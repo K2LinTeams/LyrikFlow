@@ -119,7 +119,7 @@ QComboBox {{
     color: #1B1F24;
     font-family: {font_css};
     padding: 6px 14px;
-    font-size: 13px;
+    font-size: 10pt;
     min-width: 150px;
 }}
 QComboBox:focus, QComboBox:hover {{

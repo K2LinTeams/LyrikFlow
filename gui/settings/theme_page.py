@@ -381,11 +381,6 @@ def _sync_dialog_theme(self):
     font_css = font_manager.get_font_css_family(self._font_items)
     self.setStyleSheet(build_dialog_stylesheet(font_css, primary_hex, container_hex))
 
-    if hasattr(self, "_icon_badge") and self._icon_badge:
-        self._icon_badge.setStyleSheet(
-            f"background: {container_hex}; color: {primary_hex}; border-radius: 20px; font-size: 20px; font-weight: bold;"
-        )
-
     if hasattr(self, "_nav_buttons") and self._nav_buttons and hasattr(self, "_stack"):
         cur_idx = self._stack.currentIndex()
         for i, b in enumerate(self._nav_buttons):

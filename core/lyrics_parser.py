@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import re
+import statistics
+from difflib import SequenceMatcher
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -125,6 +127,7 @@ class ParsedLyrics:
     offset_ms: int = 0
     provider: str = ""
     song_id: str = ""
+    trans_provider: str = ""
 
     def get_line_index(self, time_ms: int) -> int:
         if not self.lines:
@@ -142,6 +145,7 @@ class ParsedLyrics:
         return {
             "version": 1,
             "provider": self.provider,
+            "trans_provider": self.trans_provider,
             "song_id": self.song_id,
             "title": self.title,
             "artist": self.artist,
@@ -171,6 +175,7 @@ class ParsedLyrics:
             by=str(d.get("by", "")),
             offset_ms=int(d.get("offset_ms", 0)),
             provider=str(d.get("provider", "")),
+            trans_provider=str(d.get("trans_provider", "")),
             song_id=str(d.get("song_id", "")),
         )
 
@@ -374,6 +379,9 @@ def parse_raw_bundle(
     song_id: str = "",
     is_instrumental: bool = False,
     parse_sections: Optional[bool] = None,
+    trans_provider: str = "",
+    trans_cross_source: bool = False,
+    trans_ref_lrc_text: str = "",
 ) -> ParsedLyrics:
     if is_instrumental:
         return ParsedLyrics(
@@ -407,7 +415,12 @@ def parse_raw_bundle(
     parsed.song_id = song_id
 
     if parsed.lines and tlyric_text:
-        _attach_translations(parsed.lines, tlyric_text)
+        apply_translation(
+            parsed, tlyric_text,
+            trans_provider=(trans_provider or provider),
+            cross_source=trans_cross_source,
+            ref_lrc_text=trans_ref_lrc_text,
+        )
 
     if parsed.lines and romalrc_text:
         _attach_romaji(parsed.lines, romalrc_text)
@@ -665,11 +678,30 @@ def _process_sections_and_roles(parsed: ParsedLyrics, parse_sections: Optional[b
     return parsed
 
 
-def _match_timeline_entries(lines: list[LyricLine], entries: list[tuple[int, str]], attr_name: str) -> None:
-    if not lines or not entries:
-        return
+def _parse_tlyric_entries(tlyric_text: str) -> list[tuple[int, str]]:
+    entries: list[tuple[int, str]] = []
+    for raw in (tlyric_text or "").splitlines():
+        raw = raw.strip()
+        if not raw or raw.startswith("{") or _HEADER_RE.match(raw):
+            continue
+        timestamps = _LRC_TIME_RE.findall(raw)
+        if not timestamps:
+            continue
+        text = _LRC_TIME_RE.sub("", raw).strip()
+        if not text or _is_noise_secondary_text(text):
+            continue
+        for m_str, s_str, ms_str in timestamps:
+            entries.append((_lrc_time_to_ms(m_str, s_str, ms_str), text))
+    return entries
 
-    # 1. 过滤无效副歌词
+
+def _compute_timeline_matches(
+    lines: list[LyricLine], entries: list[tuple[int, str]],
+) -> tuple[list[tuple[int, str]], int]:
+    if not lines or not entries:
+        return [], sum(bool(line.text.strip()) for line in lines)
+
+    # Filter invalid secondary entries and preserve the original lyric line indices.
     filtered_entries: list[tuple[int, str]] = []
     for t_ms, txt in entries:
         txt_clean = txt.strip()
@@ -677,7 +709,7 @@ def _match_timeline_entries(lines: list[LyricLine], entries: list[tuple[int, str
             filtered_entries.append((t_ms, txt_clean))
 
     if not filtered_entries:
-        return
+        return [], sum(bool(line.text.strip()) for line in lines)
 
     filtered_entries.sort(key=lambda x: x[0])
 
@@ -688,7 +720,7 @@ def _match_timeline_entries(lines: list[LyricLine], entries: list[tuple[int, str
             valid_lines.append((idx, line))
 
     if not valid_lines:
-        return
+        return [], 0
 
     n = len(valid_lines)
     m = len(filtered_entries)
@@ -744,7 +776,7 @@ def _match_timeline_entries(lines: list[LyricLine], entries: list[tuple[int, str
             dp[i][j] = best_cost
             parent[i][j] = best_act
 
-    # 回溯最优对齐路径
+    # Backtrack the optimal monotonic alignment.
     curr_i, curr_j = n, m
     matched_pairs: list[tuple[int, int]] = []
     while curr_i > 0 or curr_j > 0:
@@ -761,31 +793,110 @@ def _match_timeline_entries(lines: list[LyricLine], entries: list[tuple[int, str
             break
 
     matched_pairs.reverse()
-    for l_pos, e_idx in matched_pairs:
-        orig_line_idx, line_obj = valid_lines[l_pos]
-        setattr(line_obj, attr_name, filtered_entries[e_idx][1])
+    return [(valid_lines[l_pos][0], filtered_entries[e_idx][1]) for l_pos, e_idx in matched_pairs], n
+
+
+def _match_timeline_entries(lines: list[LyricLine], entries: list[tuple[int, str]], attr_name: str) -> None:
+    matches, _ = _compute_timeline_matches(lines, entries)
+    for orig_line_idx, text in matches:
+        setattr(lines[orig_line_idx], attr_name, text)
+
+
+def _normalized_match_text(text: str) -> str:
+    return re.sub(r"[^\w]", "", text.lower(), flags=re.UNICODE)
+
+
+def estimate_timeline_offset_ms(
+    lines: list[LyricLine], candidate_entries: list[tuple[int, str]], ref_lrc_text: str = "",
+) -> int:
+    valid_lines = [(idx, line) for idx, line in enumerate(lines) if line.text.strip()]
+    entries = [(int(t), txt.strip()) for t, txt in candidate_entries if txt.strip() and not _is_noise_secondary_text(txt)]
+    if not valid_lines or not entries:
+        return 0
+
+    if ref_lrc_text:
+        ref_entries = _parse_tlyric_entries(ref_lrc_text)
+        # Reference LRC lines use the same timestamp and text rules as secondary LRCs.
+        deltas: list[int] = []
+        line_pos = 0
+        for ref_t, ref_text in ref_entries:
+            ref_norm = _normalized_match_text(ref_text)
+            if not ref_norm:
+                continue
+            for pos in range(line_pos, len(valid_lines)):
+                _, line = valid_lines[pos]
+                line_norm = _normalized_match_text(line.text)
+                if line_norm and (
+                    line_norm == ref_norm
+                    or SequenceMatcher(None, line_norm, ref_norm).ratio() >= 0.75
+                ):
+                    deltas.append(line.time_ms - ref_t)
+                    line_pos = pos + 1
+                    break
+        if len(deltas) >= 3:
+            median = statistics.median(deltas)
+            if -15000 <= median <= 15000:
+                return 0 if abs(median) < 150 else int(round(median))
+
+    # Fallback: vote for the strongest nearby timing displacement.
+    buckets: dict[int, int] = {}
+    for _, line in valid_lines:
+        for entry_t, _ in entries:
+            delta = line.time_ms - entry_t
+            if abs(delta) <= 10000:
+                bucket = int(round(delta / 250))
+                buckets[bucket] = buckets.get(bucket, 0) + 1
+    if not buckets:
+        return 0
+    peak_bucket = max(buckets, key=lambda b: sum(buckets.get(b + shift, 0) for shift in (-1, 0, 1)))
+    center = peak_bucket * 250
+    matched: dict[int, int] = {}
+    for line_idx, line in valid_lines:
+        candidates = [line.time_ms - entry_t for entry_t, _ in entries
+                      if abs(line.time_ms - entry_t) <= 10000
+                      and abs((line.time_ms - entry_t) - center) <= 600]
+        if candidates:
+            matched[line_idx] = min(candidates, key=lambda delta: abs(delta - center))
+    required = max(3, int(min(len(valid_lines), len(entries)) * 0.35))
+    if len(matched) < required:
+        return 0
+    median = statistics.median(matched.values())
+    return 0 if abs(median) < 150 else int(round(median))
+
+
+def apply_translation(
+    parsed: ParsedLyrics,
+    tlyric_text: str,
+    trans_provider: str = "",
+    cross_source: bool = False,
+    ref_lrc_text: str = "",
+    min_match_ratio: float = 0.0,
+) -> tuple[bool, float]:
+    if not any(line.text.strip() for line in parsed.lines):
+        return False, 0.0
+    entries = _parse_tlyric_entries(tlyric_text)
+    if not entries:
+        return False, 0.0
+    if cross_source:
+        delta_ms = estimate_timeline_offset_ms(parsed.lines, entries, ref_lrc_text)
+        entries = [(t + delta_ms, txt) for t, txt in entries]
+    matches, total_valid = _compute_timeline_matches(parsed.lines, entries)
+    ratio = len(matches) / max(1, total_valid)
+    if not matches or (min_match_ratio > 0 and ratio < min_match_ratio):
+        return False, ratio
+    for line in parsed.lines:
+        line.translation = ""
+    for idx, text in matches:
+        parsed.lines[idx].translation = text
+    parsed.trans_provider = trans_provider
+    return True, ratio
 
 
 def _attach_translations(lines: list[LyricLine], tlyric_text: str) -> None:
     if not lines or not tlyric_text:
         return
 
-    entries: list[tuple[int, str]] = []
-    for raw in tlyric_text.splitlines():
-        raw = raw.strip()
-        if not raw or raw.startswith("{") or _HEADER_RE.match(raw):
-            continue
-
-        ts = _LRC_TIME_RE.findall(raw)
-        if not ts:
-            continue
-        text = _LRC_TIME_RE.sub("", raw).strip()
-        if not text or _is_noise_secondary_text(text):
-            continue
-        for m_str, s_str, ms_str in ts:
-            entries.append((_lrc_time_to_ms(m_str, s_str, ms_str), text))
-
-    _match_timeline_entries(lines, entries, "translation")
+    _match_timeline_entries(lines, _parse_tlyric_entries(tlyric_text), "translation")
 
 
 def _clean_romaji_line(raw: str) -> str:

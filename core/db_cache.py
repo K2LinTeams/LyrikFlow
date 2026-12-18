@@ -52,6 +52,7 @@ def _prune_db_cache(cursor: sqlite3.Cursor) -> None:
                     LIMIT ?
                 );
             """, (excess,))
+        cursor.execute("DELETE FROM song_translations WHERE track_key NOT IN (SELECT track_key FROM song_cache)")
     except Exception as e:
         print(f"[db_cache] 自动清理数据库缓存异常: {e}")
 
@@ -122,6 +123,20 @@ def init_db() -> None:
                 CREATE INDEX IF NOT EXISTS idx_song_offsets_key 
                 ON song_offsets(track_key);
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS song_translations (
+                    track_key TEXT NOT NULL, provider TEXT NOT NULL, tlyric TEXT NOT NULL,
+                    ref_lrc TEXT DEFAULT '', updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (track_key, provider)
+                );
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_song_translations_track ON song_translations(track_key)")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS song_trans_prefs (
+                    track_key TEXT PRIMARY KEY, trans_provider TEXT NOT NULL DEFAULT '',
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
             conn.commit()
         finally:
             conn.close()
@@ -133,6 +148,91 @@ def _normalize_key_str(s: str) -> str:
 
 def make_track_key(title: str, artist: str) -> str:
     return f"{_normalize_key_str(title)}|||{_normalize_key_str(artist)}"
+
+
+def _track_key_variants(title: str, artist: str) -> tuple[str, str, str]:
+    key = make_track_key(title, artist)
+    raw_key = f"{title.lower().strip()}|||{artist.lower().strip()}"
+    return key, raw_key, raw_key.replace("'", "’")
+
+
+def save_song_translations(title: str, artist: str, candidates: dict[str, tuple[str, str]]) -> None:
+    if not title:
+        return
+    key = make_track_key(title, artist)
+    with _lock:
+        conn = _get_connection()
+        try:
+            for provider, (tlyric, ref_lrc) in candidates.items():
+                if not tlyric:
+                    continue
+                conn.execute("""
+                    INSERT INTO song_translations (track_key, provider, tlyric, ref_lrc, updated_at)
+                    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(track_key, provider) DO UPDATE SET
+                        tlyric = excluded.tlyric, ref_lrc = excluded.ref_lrc, updated_at = CURRENT_TIMESTAMP
+                """, (key, str(provider), str(tlyric), str(ref_lrc or "")))
+            conn.commit()
+        except Exception as e:
+            print(f"[db_cache] 保存多源译文异常: {e}")
+        finally:
+            conn.close()
+
+
+def get_song_translations(title: str, artist: str) -> dict[str, dict[str, str]]:
+    if not title:
+        return {}
+    with _lock:
+        conn = _get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT provider, tlyric, ref_lrc FROM song_translations WHERE track_key IN (?, ?, ?)", _track_key_variants(title, artist))
+            return {str(r[0]): {"tlyric": str(r[1] or ""), "ref_lrc": str(r[2] or "")} for r in cursor.fetchall()}
+        except Exception as e:
+            print(f"[db_cache] 查询多源译文异常: {e}")
+            return {}
+        finally:
+            conn.close()
+
+
+def get_song_trans_pref(title: str, artist: str) -> str:
+    if not title:
+        return ""
+    with _lock:
+        conn = _get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT trans_provider FROM song_trans_prefs WHERE track_key IN (?, ?, ?)", _track_key_variants(title, artist))
+            row = cursor.fetchone()
+            return str(row[0] or "") if row else ""
+        except Exception as e:
+            print(f"[db_cache] 查询歌曲译文偏好异常: {e}")
+            return ""
+        finally:
+            conn.close()
+
+
+def set_song_trans_pref(title: str, artist: str, trans_provider: str) -> None:
+    if not title:
+        return
+    provider = str(trans_provider or "").strip()
+    with _lock:
+        conn = _get_connection()
+        try:
+            if not provider:
+                conn.execute("DELETE FROM song_trans_prefs WHERE track_key IN (?, ?, ?)", _track_key_variants(title, artist))
+            else:
+                conn.execute("""
+                    INSERT INTO song_trans_prefs (track_key, trans_provider, updated_at)
+                    VALUES (?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(track_key) DO UPDATE SET
+                        trans_provider = excluded.trans_provider, updated_at = CURRENT_TIMESTAMP
+                """, (make_track_key(title, artist), provider))
+            conn.commit()
+        except Exception as e:
+            print(f"[db_cache] 设置歌曲译文偏好异常: {e}")
+        finally:
+            conn.close()
 
 
 def get_song_cache(title: str, artist: str) -> Optional[dict[str, Any]]:

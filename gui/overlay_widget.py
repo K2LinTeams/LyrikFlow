@@ -856,17 +856,29 @@ class OverlayWidget(QWidget):
 
     def contextMenuEvent(self, e):
         menu = QMenu(self)
-        menu.setStyleSheet("""
+        menu_style = """
             QMenu { background: rgba(26, 28, 40, 0.95); color: #fff;
                     border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 10px;
                     padding: 6px; font-size: 13px; }
             QMenu::item { padding: 6px 24px; border-radius: 6px; }
             QMenu::item:selected { background: rgba(255, 255, 255, 0.15); }
-        """)
+        """
+        menu.setStyleSheet(menu_style)
         act_full = menu.addAction("🖥  沉浸全画幅模式")
         menu.addSeparator()
         label_tr = ("✓" if self._show_translation else " ") + "  显示译文"
         act_tr = menu.addAction(label_tr)
+        trans_menu = menu.addMenu("🌐  翻译源")
+        trans_menu.setStyleSheet(menu_style)
+        cur_trans_prov, cached_sources = self._ctrl.get_translation_menu_state() if hasattr(self._ctrl, "get_translation_menu_state") else ("", [])
+        lyrics = getattr(self._ctrl, "_lyrics", None)
+        if not lyrics or lyrics.is_instrumental or not lyrics.lines:
+            trans_menu.setEnabled(False)
+        else:
+            for prov, name in (("netease", "网易云音乐"), ("qqmusic", "QQ 音乐")):
+                label = ("✓  " if cur_trans_prov == prov else "   ") + name + ("" if prov in cached_sources else " (获取)")
+                act = trans_menu.addAction(label)
+                act.triggered.connect(lambda _=False, p=prov: self._ctrl.switch_translation_source(p))
         label_ro = ("✓" if self._show_romaji else " ") + "  显示罗马音"
         act_ro = menu.addAction(label_ro)
         label_sec = ("✓" if settings.get_parse_sections() else " ") + "  段落解析"
