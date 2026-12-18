@@ -246,6 +246,30 @@ def _create_ui_page(self) -> QWidget:
     trans_l.addWidget(self._switch_trans)
     l.addWidget(card_trans)
 
+    card_trans_provider = MD3Card(bg="#FFFFFF", border="#E1E8F5", radius=18)
+    trans_provider_l = QHBoxLayout(card_trans_provider)
+    trans_provider_l.setContentsMargins(18, 14, 18, 14)
+    trans_provider_v = QVBoxLayout()
+    trans_provider_v.setSpacing(2)
+    lbl_trans_provider_t = QLabel("默认翻译源偏好")
+    lbl_trans_provider_t.setStyleSheet("font-size: 14px; font-weight: 600; color: #1B1F24;")
+    lbl_trans_provider_d = QLabel("优先选用的译文来源（单曲右键切换可覆盖此偏好）")
+    lbl_trans_provider_d.setStyleSheet("font-size: 11px; color: #6E7781;")
+    lbl_trans_provider_d.setWordWrap(True)
+    trans_provider_v.addWidget(lbl_trans_provider_t)
+    trans_provider_v.addWidget(lbl_trans_provider_d)
+    trans_provider_l.addLayout(trans_provider_v, 1)
+
+    self._combo_trans_provider = QComboBox()
+    self._combo_trans_provider.addItem("跟随主歌词源", "follow_main")
+    self._combo_trans_provider.addItem("优先网易云音乐", "netease")
+    self._combo_trans_provider.addItem("优先 QQ 音乐", "qqmusic")
+    idx_trans_provider = self._combo_trans_provider.findData(settings.get_preferred_trans_provider())
+    if idx_trans_provider >= 0:
+        self._combo_trans_provider.setCurrentIndex(idx_trans_provider)
+    trans_provider_l.addWidget(self._combo_trans_provider)
+    l.addWidget(card_trans_provider)
+
     # 功能开关卡片：罗马音
     card_roma = MD3Card(bg="#FFFFFF", border="#E1E8F5", radius=18)
     roma_l = QHBoxLayout(card_roma)
@@ -438,7 +462,7 @@ def _create_lyric_override_card(self) -> QWidget:
     top_v.setSpacing(2)
     lbl_title = QLabel("单曲歌词源与版本指定")
     lbl_title.setStyleSheet("font-size: 14px; font-weight: 600; color: #1B1F24;")
-    lbl_desc = QLabel("若歌曲存在多个版本，可以在这里手动指定一个")
+    lbl_desc = QLabel("若歌曲存在多个版本，可在此选用全歌词或仅拼合指定版本的译文")
     lbl_desc.setStyleSheet("font-size: 11px; color: #6E7781;")
     lbl_desc.setWordWrap(True)
     top_v.addWidget(lbl_title)
@@ -601,7 +625,18 @@ def _refresh_override_status_badge(self):
         return
 
     prov_code, prov_name, lyric_type = self._get_current_lyric_info()
-    self._lbl_override_badge.setText(f"{prov_name} - {lyric_type}")
+    parsed = getattr(self, "_active_applied_parsed", None)
+    if not parsed and self._current_title:
+        cached = db_cache.get_song_cache(self._current_title, self._current_artist)
+        parsed = cached.get("parsed") if cached else None
+    if not parsed and self._controller and getattr(self._controller, "_lyrics", None):
+        parsed = self._controller._lyrics
+    trans_provider = (getattr(parsed, "trans_provider", "") or "").lower().strip()
+    trans_names = {"netease": "网易云", "qqmusic": "QQ音乐", "lrclib": "LRCLIB"}
+    badge_text = f"{prov_name} - {lyric_type}"
+    if trans_provider and trans_provider != prov_code:
+        badge_text += f" · 译:{trans_names.get(trans_provider, trans_provider)}"
+    self._lbl_override_badge.setText(badge_text)
 
     if prov_code == "netease":
         self._lbl_override_badge.setStyleSheet("background: #FCE8E6; color: #C5221F; border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: bold;")
@@ -682,6 +717,12 @@ def _render_search_results(self, items: list[SearchSongItem]):
         return
 
     cached = db_cache.get_song_cache(self._current_title, self._current_artist) if self._current_title else None
+    main_parsed = cached.get("parsed") if cached else None
+    if not main_parsed:
+        main_parsed = getattr(self, "_active_applied_parsed", None)
+    if not main_parsed and self._controller and getattr(self._controller, "_lyrics", None):
+        main_parsed = self._controller._lyrics
+    has_main_lyrics = bool(main_parsed and not main_parsed.is_instrumental and main_parsed.lines)
     active_song_id = str(cached.get("song_id", "")) if cached else ""
     active_prov = str(cached.get("provider", "")).lower() if cached else ""
     if not active_song_id and self._controller and hasattr(self._controller, "_lyrics") and self._controller._lyrics:
@@ -752,17 +793,43 @@ def _render_search_results(self, items: list[SearchSongItem]):
         v_info.addWidget(lbl_meta)
         row.addLayout(v_info, 1)
 
+        action_row = QHBoxLayout()
+        action_row.setSpacing(6)
+        item_provider = (item.provider or "").lower().strip()
+        active_trans_item = getattr(self, "_active_trans_item", None)
+        is_current_trans = bool(
+            active_trans_item
+            and (active_trans_item.provider or "").lower() == item_provider
+            and (
+                str(active_trans_item.song_id) == str(item.song_id)
+                or (item.song_mid and item.song_mid == getattr(active_trans_item, "song_mid", ""))
+            )
+        )
+        if has_main_lyrics and item_provider in ("netease", "qqmusic"):
+            if is_current_trans:
+                btn_trans_used = QPushButton("当前译文 ✓")
+                btn_trans_used.setEnabled(False)
+                btn_trans_used.setFixedHeight(28)
+                btn_trans_used.setStyleSheet("background: #E8F0FE; color: #1967D2; border-radius: 14px; padding: 2px 10px; font-size: 11px; font-weight: bold;")
+                action_row.addWidget(btn_trans_used)
+            elif not is_current or (getattr(main_parsed, "trans_provider", "") or "").lower() != item_provider:
+                btn_trans = QPushButton("仅拼合译文")
+                apply_chip(btn_trans)
+                btn_trans.clicked.connect(lambda _, it=item, b=btn_trans: self._on_apply_translation_item_clicked(it, b))
+                action_row.addWidget(btn_trans)
+
         if is_current:
-            btn_used = QPushButton("当前已选 ✓")
+            btn_used = QPushButton("当前主歌词 ✓")
             btn_used.setEnabled(False)
             btn_used.setFixedHeight(28)
             btn_used.setStyleSheet("background: #E8F0FE; color: #1967D2; border-radius: 14px; padding: 2px 10px; font-size: 11px; font-weight: bold;")
-            row.addWidget(btn_used)
+            action_row.addWidget(btn_used)
         else:
-            btn_apply = QPushButton("选用此版本")
+            btn_apply = QPushButton("选用全歌词")
             apply_chip(btn_apply)
             btn_apply.clicked.connect(lambda _, it=item, b=btn_apply: self._on_apply_song_item_clicked(it, b))
-            row.addWidget(btn_apply)
+            action_row.addWidget(btn_apply)
+        row.addLayout(action_row)
 
         self._results_layout.addWidget(item_card)
 
@@ -776,12 +843,13 @@ def _on_apply_song_item_clicked(self, item: SearchSongItem, btn: QPushButton):
     track_title = self._current_title or item.title
     track_artist = self._current_artist or item.artist
 
-    self._apply_worker = ApplyVersionWorker(track_title, track_artist, item, self)
+    self._apply_worker = ApplyVersionWorker(track_title, track_artist, item, parent=self)
 
     def on_done(ok, msg, parsed_obj):
         if ok:
             self._active_applied_item = item
             self._active_applied_parsed = parsed_obj
+            self._active_trans_item = None
             if self._controller and hasattr(self._controller, "_reload_current_song_lyrics"):
                 self._controller._reload_current_song_lyrics()
             self._refresh_override_status_badge()
@@ -790,7 +858,7 @@ def _on_apply_song_item_clicked(self, item: SearchSongItem, btn: QPushButton):
             elif self._last_search_results:
                 self._render_search_results(self._last_search_results)
         else:
-            btn.setText("选用此版本")
+            btn.setText("选用全歌词")
             btn.setEnabled(True)
             from PyQt6.QtWidgets import QMessageBox
 
@@ -798,6 +866,38 @@ def _on_apply_song_item_clicked(self, item: SearchSongItem, btn: QPushButton):
             if item.provider.lower() in ("qqmusic", "netease"):
                 tip = "\n\n该条目暂未拥有歌词数据，尝试一下其他音源吧"
             QMessageBox.warning(self, "应用失败", f"无法获取此版本的歌词：{msg}{tip}")
+
+    self._apply_worker.apply_finished.connect(on_done)
+    self._apply_worker.start()
+
+
+def _on_apply_translation_item_clicked(self, item: SearchSongItem, btn: QPushButton):
+    btn.setText("拼合中...")
+    btn.setEnabled(False)
+
+    track_title = self._current_title or item.title
+    track_artist = self._current_artist or item.artist
+    self._apply_worker = ApplyVersionWorker(
+        track_title, track_artist, item, mode="translation", parent=self
+    )
+
+    def on_done(ok, msg, parsed_obj):
+        if ok:
+            self._active_applied_parsed = parsed_obj
+            self._active_trans_item = item
+            if self._controller and hasattr(self._controller, "_reload_current_song_lyrics"):
+                self._controller._reload_current_song_lyrics()
+            self._refresh_override_status_badge()
+            if self._displayed_search_results:
+                self._render_search_results(self._displayed_search_results)
+            elif self._last_search_results:
+                self._render_search_results(self._last_search_results)
+        else:
+            btn.setText("仅拼合译文")
+            btn.setEnabled(True)
+            from PyQt6.QtWidgets import QMessageBox
+
+            QMessageBox.warning(self, "拼合译文失败", msg)
 
     self._apply_worker.apply_finished.connect(on_done)
     self._apply_worker.start()

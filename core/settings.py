@@ -55,6 +55,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "show_line_progress": True,
         "offset_ms": 0,
         "parse_sections": True,
+        "preferred_trans_provider": "follow_main",
     },
     "fullscreen": {
         "context_lines": 5,
@@ -65,6 +66,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "smtc": {
         "watched_apps": ["cloudmusic.exe"],
+        "netease_ocr_sync": True,
     },
     "theme": {
         "preset": "classic",
@@ -77,6 +79,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "progress_end": "#A0E6FF",
             "accent": "#78CDFF",
         },
+    },
+    "ai": {
+        "enabled": False,
+        "base_url": "https://api.openai.com/v1",
+        "api_key": "",
+        "model": "gpt-4o-mini",
+        "timeout_sec": 8,
+        "auto_match_version": True,
+        "auto_select_translation": True,
+        "fallback_translate": False,
+        "translation_style_preset": "balanced",
+        "translation_style_custom": "",
     },
 }
 
@@ -233,6 +247,10 @@ def get_show_line_progress() -> bool:
 def get_parse_sections() -> bool:
     return bool(_get(["lyrics", "parse_sections"], True))
 
+def get_preferred_trans_provider() -> str:
+    value = str(_get(["lyrics", "preferred_trans_provider"], "follow_main")).strip()
+    return value if value in {"follow_main", "netease", "qqmusic"} else "follow_main"
+
 def get_watched_apps() -> list[str]:
     val = _get(["smtc", "watched_apps"], ["cloudmusic.exe"])
     if isinstance(val, list):
@@ -240,6 +258,9 @@ def get_watched_apps() -> list[str]:
     if isinstance(val, str):
         return [v.strip() for v in val.split(",") if v.strip()]
     return ["cloudmusic.exe"]
+
+def get_netease_ocr_sync() -> bool:
+    return bool(_get(["smtc", "netease_ocr_sync"], True))
 
 def get_mode() -> str:
     return str(_get(["window", "mode"], "overlay"))
@@ -299,6 +320,47 @@ def get_font_configs() -> list[dict]:
             pass
     return []
 
+def get_ai_config() -> dict[str, Any]:
+    val = _get(["ai"], DEFAULT_CONFIG["ai"])
+    return copy.deepcopy(val) if isinstance(val, dict) else copy.deepcopy(DEFAULT_CONFIG["ai"])
+
+def get_ai_enabled() -> bool:
+    return bool(_get(["ai", "enabled"], False))
+
+def get_ai_base_url() -> str:
+    return str(_get(["ai", "base_url"], "https://api.openai.com/v1") or "").strip().rstrip("/")
+
+def get_ai_api_key() -> str:
+    return str(_get(["ai", "api_key"], "") or "").strip()
+
+def get_ai_model() -> str:
+    return str(_get(["ai", "model"], "gpt-4o-mini") or "").strip()
+
+def get_ai_timeout_sec() -> int:
+    try:
+        return max(3, min(60, int(_get(["ai", "timeout_sec"], 8))))
+    except (TypeError, ValueError):
+        return 8
+
+def get_ai_auto_match_version() -> bool:
+    return bool(_get(["ai", "auto_match_version"], True))
+
+def get_ai_auto_select_translation() -> bool:
+    return bool(_get(["ai", "auto_select_translation"], True))
+
+def get_ai_fallback_translate() -> bool:
+    return bool(_get(["ai", "fallback_translate"], False))
+
+def get_ai_translation_style_preset() -> str:
+    val = str(_get(["ai", "translation_style_preset"], "balanced") or "").strip()
+    return val if val in {"balanced", "poetic", "literal", "anime", "custom"} else "balanced"
+
+def get_ai_translation_style_custom() -> str:
+    return str(_get(["ai", "translation_style_custom"], "") or "")
+
+def is_ai_ready() -> bool:
+    return get_ai_enabled() and bool(get_ai_base_url()) and bool(get_ai_model())
+
 
 # ── 写入接口 ─────────────────────────────────────────────────────────────────
 def set_opacity(v: float) -> None:
@@ -342,8 +404,17 @@ def set_show_line_progress(v: bool) -> None:
 def set_parse_sections(v: bool) -> None:
     _set(["lyrics", "parse_sections"], bool(v))
 
+def set_preferred_trans_provider(provider: str) -> None:
+    value = str(provider or "").strip()
+    if value not in {"follow_main", "netease", "qqmusic"}:
+        value = "follow_main"
+    _set(["lyrics", "preferred_trans_provider"], value)
+
 def set_watched_apps(apps: list[str]) -> None:
     _set(["smtc", "watched_apps"], [str(a).strip() for a in apps if str(a).strip()])
+
+def set_netease_ocr_sync(enabled: bool) -> None:
+    _set(["smtc", "netease_ocr_sync"], bool(enabled))
 
 def set_mode(v: str) -> None:
     _set(["window", "mode"], str(v))
@@ -389,6 +460,43 @@ def set_all_song_offsets(offsets: dict[str, int]) -> None:
 
 def set_font_configs(configs: list[dict]) -> None:
     _set(["font", "configs"], configs)
+
+def set_ai_enabled(enabled: bool) -> None:
+    _set(["ai", "enabled"], bool(enabled))
+
+def set_ai_base_url(url: str) -> None:
+    _set(["ai", "base_url"], str(url or "").strip().rstrip("/"))
+
+def set_ai_api_key(key: str) -> None:
+    _set(["ai", "api_key"], str(key or "").strip())
+
+def set_ai_model(model: str) -> None:
+    _set(["ai", "model"], str(model or "").strip())
+
+def set_ai_timeout_sec(sec: int) -> None:
+    try:
+        value = max(3, min(60, int(sec)))
+    except (TypeError, ValueError):
+        value = 8
+    _set(["ai", "timeout_sec"], value)
+
+def set_ai_auto_match_version(enabled: bool) -> None:
+    _set(["ai", "auto_match_version"], bool(enabled))
+
+def set_ai_auto_select_translation(enabled: bool) -> None:
+    _set(["ai", "auto_select_translation"], bool(enabled))
+
+def set_ai_fallback_translate(enabled: bool) -> None:
+    _set(["ai", "fallback_translate"], bool(enabled))
+
+def set_ai_translation_style_preset(preset: str) -> None:
+    value = str(preset or "").strip()
+    if value not in {"balanced", "poetic", "literal", "anime", "custom"}:
+        value = "balanced"
+    _set(["ai", "translation_style_preset"], value)
+
+def set_ai_translation_style_custom(text: str) -> None:
+    _set(["ai", "translation_style_custom"], str(text or ""))
 
 
 # ── 主题与配色方案接口 ────────────────────────────────────────────────────────

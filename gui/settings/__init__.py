@@ -34,7 +34,7 @@ from .styles import (
     build_dialog_stylesheet,
 )
 from .widgets import MD3Switch
-from .workers import ApplyVersionWorker, SearchVersionWorker
+from .workers import AITestConnectionWorker, ApplyVersionWorker, SearchVersionWorker
 
 
 class SettingsDialog(QDialog):
@@ -90,8 +90,10 @@ class SettingsDialog(QDialog):
         self._displayed_search_results: list[SearchSongItem] = []
         self._last_search_results: list[SearchSongItem] = []
         self._active_applied_item: Optional[SearchSongItem] = None
+        self._active_trans_item: Optional[SearchSongItem] = None
         self._search_worker: Optional[SearchVersionWorker] = None
         self._apply_worker: Optional[ApplyVersionWorker] = None
+        self._ai_test_worker: Optional[AITestConnectionWorker] = None
         self._override_provider_filter: str = "all"
         self._provider_chips: dict[str, QPushButton] = {}
 
@@ -186,12 +188,13 @@ class SettingsDialog(QDialog):
         header = QHBoxLayout()
         header.setSpacing(14)
 
-        self._icon_badge = QLabel("♫")
+        from gui.app_icon import render_icon_pixmap
+        self._icon_badge = QLabel()
         self._icon_badge.setFixedSize(40, 40)
         self._icon_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._icon_badge.setStyleSheet(
-            "background: #D3E3FD; color: #0B57D0; border-radius: 20px; font-size: 20px; font-weight: bold;"
-        )
+        self._icon_badge.setScaledContents(False)
+        self._icon_badge.setStyleSheet("background: transparent; border: none;")
+        self._icon_badge.setPixmap(render_icon_pixmap(40, dpr=2.0))
         header.addWidget(self._icon_badge)
 
         v_titles = QVBoxLayout()
@@ -225,12 +228,14 @@ class SettingsDialog(QDialog):
         self._btn_tab_ui = QPushButton("歌词显示")
         self._btn_tab_theme = QPushButton("配色方案")
         self._btn_tab_smtc = QPushButton("播放与同步")
+        self._btn_tab_ai = QPushButton("AI 助手")
 
         self._nav_buttons = [
             self._btn_tab_font,
             self._btn_tab_ui,
             self._btn_tab_theme,
             self._btn_tab_smtc,
+            self._btn_tab_ai,
         ]
         for i, b in enumerate(self._nav_buttons):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -245,6 +250,7 @@ class SettingsDialog(QDialog):
         self._stack.addWidget(self._make_scrollable(self._create_ui_page()))
         self._stack.addWidget(self._make_scrollable(self._create_theme_page()))
         self._stack.addWidget(self._make_scrollable(self._create_smtc_page()))
+        self._stack.addWidget(self._make_scrollable(self._create_ai_page()))
         root.addWidget(self._stack, 1)
 
         footer = QHBoxLayout()
@@ -383,6 +389,13 @@ class SettingsDialog(QDialog):
         _render_font_items,
         _rescan_fonts,
     )
+    from .ai_page import (
+        _create_ai_page,
+        _on_ai_test_clicked,
+        _on_ai_test_finished,
+        _toggle_ai_key_visibility,
+        _update_ai_controls_enabled,
+    )
     from .smtc_page import (
         _add_app_preset,
         _create_smtc_page,
@@ -417,6 +430,7 @@ class SettingsDialog(QDialog):
         _do_search_override_versions,
         _get_current_lyric_info,
         _on_apply_song_item_clicked,
+        _on_apply_translation_item_clicked,
         _on_opacity_slider_changed,
         _refresh_override_status_badge,
         _refresh_preview_visibility,

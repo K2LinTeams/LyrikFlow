@@ -36,6 +36,7 @@ fullscreen:
 smtc:
   watched_apps:             # 监听的音乐软件进程列表，留空为监听全部
     - cloudmusic.exe
+  netease_ocr_sync: true    # 网易云桌面歌词开启时用低频 OCR 自动校准时钟
 
 theme:
   preset: "classic"         # 配色预设
@@ -47,3 +48,16 @@ theme:
     progress_start: "#FFFFFF"
     progress_end: "#A0E6FF"
     accent: "#78CDFF"
+
+# AI 辅助功能（默认关闭；兼容 OpenAI 标准 chat/completions 接口及本地模型）
+ai:
+  enabled: false
+  base_url: "https://api.openai.com/v1"
+  api_key: ""
+  model: "gpt-4o-mini"
+  timeout_sec: 8
+  auto_match_version: true
+  auto_select_translation: true
+  fallback_translate: false
+  translation_style_preset: "balanced" # balanced / poetic / literal / anime / custom
+  translation_style_custom: ""
