@@ -4,6 +4,7 @@ scripts/build_nuitka.py — Nuitka Build
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import io
 import os
 import shutil
@@ -46,6 +47,47 @@ def ensure_icon(force: bool = False) -> str:
     return icon_path
 
 
+def collect_winrt_nuitka_args() -> list[str]:
+    """Collect Nuitka package and data-file flags for PyWinRT 3.x/4.x."""
+    packages = {"winrt", "winrt.runtime", "winrt.system"}
+    data_files: dict[str, str] = {}
+
+    for dist in importlib.metadata.distributions():
+        for file in dist.files or []:
+            rel_posix = str(file).replace("\\", "/")
+            if not rel_posix.startswith("winrt/"):
+                continue
+            pkg_dir, _, filename = rel_posix.rpartition("/")
+            if not pkg_dir:
+                continue
+            if filename == "_table.pywinrt":
+                packages.add(pkg_dir.replace("/", "."))
+                data_files[rel_posix] = os.path.abspath(str(dist.locate_file(file)))
+            elif filename.lower().endswith(".dll"):
+                data_files[rel_posix] = os.path.abspath(str(dist.locate_file(file)))
+
+    try:
+        import winrt
+
+        for root_path in getattr(winrt, "__path__", []):
+            if not os.path.isdir(root_path):
+                continue
+            for dirpath, _, filenames in os.walk(root_path):
+                if "__pycache__" in dirpath:
+                    continue
+                if "__init__.py" in filenames:
+                    rel_dir = os.path.relpath(dirpath, root_path)
+                    dotted = "winrt" if rel_dir == "." else "winrt." + rel_dir.replace(os.sep, ".")
+                    packages.add(dotted)
+    except Exception as e:
+        print(f"[Build Warning] Could not scan winrt package tree: {e}")
+
+    args = [f"--include-package={pkg}" for pkg in sorted(packages)]
+    for rel_posix in sorted(data_files):
+        args.append(f"--include-data-file={data_files[rel_posix]}={rel_posix}")
+    return args
+
+
 def run_nuitka(clean: bool = False) -> str:
     dist_dir = os.path.join(PROJECT_ROOT, "dist")
     build_dir = os.path.join(PROJECT_ROOT, "build")
@@ -78,7 +120,6 @@ def run_nuitka(clean: bool = False) -> str:
         "--include-package=core",
         "--include-package=gui",
         "--include-package=yaml",
-        "--include-windows-runtime-dlls=no",
         "--nofollow-import-to=PyQt6.QtPdf",
         "--nofollow-import-to=PyQt6.QtNetwork",
         "--nofollow-import-to=PyQt6.QtSvg",
@@ -97,7 +138,7 @@ def run_nuitka(clean: bool = False) -> str:
     if icon_path and os.path.exists(icon_path):
         cmd.append(f"--windows-icon-from-ico={icon_path}")
 
-    cmd.append("--include-package=winrt")
+    cmd.extend(collect_winrt_nuitka_args())
 
     cmd.append(main_script)
 

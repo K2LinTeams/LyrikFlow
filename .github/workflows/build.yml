@@ -39,10 +39,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.nuitka-cache
-          key: ${{ runner.os }}-nuitka-${{ github.ref_name }}-${{ github.sha }}
+          key: ${{ runner.os }}-nuitka-${{ hashFiles('requirements.txt', 'assets/icon.ico', 'scripts/build_nuitka.py') }}-${{ github.ref_name }}-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-nuitka-${{ github.ref_name }}-
-            ${{ runner.os }}-nuitka-
+            ${{ runner.os }}-nuitka-${{ hashFiles('requirements.txt', 'assets/icon.ico', 'scripts/build_nuitka.py') }}-${{ github.ref_name }}-
+            ${{ runner.os }}-nuitka-${{ hashFiles('requirements.txt', 'assets/icon.ico', 'scripts/build_nuitka.py') }}-
 
       - name: Install Python Dependencies
         run: |

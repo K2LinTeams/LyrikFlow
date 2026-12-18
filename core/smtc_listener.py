@@ -4,8 +4,11 @@ smtc_listener.py — SMTC 媒体会话监听器
 from __future__ import annotations
 
 import asyncio
+import os
+import sys
 import threading
 import time
+import traceback
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -129,7 +132,24 @@ class SMTCListener(QThread):
 
     # ── 主循环 ───────────────────────────────────────────────────────────────
     def run(self) -> None:
-        asyncio.run(self._main_loop())
+        try:
+            asyncio.run(self._main_loop())
+        except Exception:
+            tb = traceback.format_exc()
+            print("\n[SMTCListener Error] 监听线程异常退出:\n" + tb, file=sys.stderr)
+            self._append_error_log("SMTCListener.run unhandled exception", tb)
+
+    @staticmethod
+    def _append_error_log(context: str, tb_text: str) -> None:
+        try:
+            data_dir = getattr(settings, "DATA_DIR", "") or os.path.join(os.getcwd(), "data")
+            os.makedirs(data_dir, exist_ok=True)
+            log_path = os.path.join(data_dir, "lyrikflow.log")
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(f"[{ts}] {context}\n{tb_text}\n")
+        except Exception:
+            pass
 
     async def _main_loop(self) -> None:
         from winrt.windows.media.control import (

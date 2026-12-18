@@ -9,6 +9,7 @@ from PyQt6.QtGui import (
     QBrush,
     QColor,
     QIcon,
+    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -143,6 +144,46 @@ def create_app_icon() -> QIcon:
     return icon
 
 
+def _pixmap_to_ico_dib(pixmap: QPixmap) -> bytes:
+    """Encode a QPixmap as a 32-bit bottom-up BGRA BMP DIB with 1-bit AND mask for ICO."""
+    image = pixmap.toImage().convertToFormat(QImage.Format.Format_ARGB32)
+    w, h = image.width(), image.height()
+    bpl = image.bytesPerLine()
+    ptr = image.constBits()
+    ptr.setsize(image.sizeInBytes())
+    raw = bytes(ptr)
+
+    xor_rows = bytearray()
+    and_stride = ((w + 31) // 32) * 4
+    and_rows = bytearray()
+    row_bytes = w * 4
+
+    for y in range(h - 1, -1, -1):
+        row = raw[y * bpl : y * bpl + row_bytes]
+        xor_rows.extend(row)
+        and_row = bytearray(and_stride)
+        for x in range(w):
+            if row[x * 4 + 3] == 0:
+                and_row[x >> 3] |= 0x80 >> (x & 7)
+        and_rows.extend(and_row)
+
+    header = struct.pack(
+        "<IiiHHIIiiII",
+        40,
+        w,
+        h * 2,
+        1,
+        32,
+        0,
+        len(xor_rows) + len(and_rows),
+        0,
+        0,
+        0,
+        0,
+    )
+    return header + bytes(xor_rows) + bytes(and_rows)
+
+
 def save_multi_size_ico(icon_path: str, sizes: tuple[int, ...] = ICO_SIZES) -> str:
     from PyQt6.QtGui import QGuiApplication
     if QGuiApplication.instance() is None:
@@ -151,22 +192,26 @@ def save_multi_size_ico(icon_path: str, sizes: tuple[int, ...] = ICO_SIZES) -> s
     os.makedirs(parent, exist_ok=True)
     frames = []
     for size in sizes:
-        buffer = QBuffer()
-        data = QByteArray()
-        buffer.setBuffer(data)
-        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-        render_icon_pixmap(size).save(buffer, "PNG")
-        buffer.close()
-        frames.append((size, bytes(data)))
+        px = render_icon_pixmap(size)
+        if size < 256:
+            frames.append((size, _pixmap_to_ico_dib(px)))
+        else:
+            buffer = QBuffer()
+            data = QByteArray()
+            buffer.setBuffer(data)
+            buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+            px.save(buffer, "PNG")
+            buffer.close()
+            frames.append((size, bytes(data)))
     directory_size = 6 + 16 * len(frames)
     offset = directory_size
     entries = []
     payload = bytearray()
-    for size, png in frames:
+    for size, frame_bytes in frames:
         wh = 0 if size >= 256 else size
-        entries.append(struct.pack("<BBBBHHII", wh, wh, 0, 0, 1, 32, len(png), offset))
-        payload.extend(png)
-        offset += len(png)
+        entries.append(struct.pack("<BBBBHHII", wh, wh, 0, 0, 1, 32, len(frame_bytes), offset))
+        payload.extend(frame_bytes)
+        offset += len(frame_bytes)
     with open(icon_path, "wb") as stream:
         stream.write(struct.pack("<HHH", 0, 1, len(frames)))
         stream.write(b"".join(entries))
