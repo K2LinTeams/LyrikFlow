@@ -4,6 +4,7 @@ lyrics_window.py — 主控制器
 from __future__ import annotations
 
 import sys
+import threading
 from typing import Optional
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QObject, QTimer
@@ -14,6 +15,7 @@ try:
     from core import settings, db_cache, lyrics_fetcher, lyrics_parser
     from core.lyrics_parser import ParsedLyrics
     from core.smtc_listener import SMTCListener
+    from core.netease_ocr_sync import NetEaseOcrSyncer
     from core.sleep_inhibitor import inhibitor
     from gui.overlay_widget import OverlayWidget
     from gui.fullscreen_widget import FullscreenWidget
@@ -25,6 +27,7 @@ except ImportError:
     import lyrics_parser
     from lyrics_parser import ParsedLyrics
     from smtc_listener import SMTCListener
+    from netease_ocr_sync import NetEaseOcrSyncer
     from sleep_inhibitor import inhibitor
     from overlay_widget import OverlayWidget
     from fullscreen_widget import FullscreenWidget
@@ -61,6 +64,11 @@ class FetchThread(QThread):
             hd_cover = cached.get("hd_cover")
             sub_name = cached.get("sub_name", "")
             self.done.emit(cached["parsed"], self._title, self._artist, hd_cover, sub_name)
+            updated = lyrics_fetcher.apply_ai_fallback_to_cached(
+                self._title, self._artist, cached["parsed"], hd_cover, sub_name
+            )
+            if updated is not None and not self._is_cancelled:
+                self.done.emit(updated, self._title, self._artist, hd_cover, sub_name)
             return
 
         # 多源解析管线
@@ -82,8 +90,12 @@ class FetchThread(QThread):
 
 # ── 主控制器 ──────────────────────────────────────────────────────────────────
 class LyricsWindow(QObject):
+    _sig_trans_switched = pyqtSignal(str, str, object, str)
+
     def __init__(self):
         super().__init__()
+
+        self._sig_trans_switched.connect(self._on_trans_switched)
 
         self._mode: str = settings.get_mode()
         self._lyrics: Optional[ParsedLyrics] = None
@@ -93,6 +105,7 @@ class LyricsWindow(QObject):
         self._thumb_bytes: bytes  = b""
         self._is_playing: bool    = False
         self._fetch_thread: Optional[FetchThread] = None
+        self._trans_switching: bool = False
 
         # ── 创建 UI ──────────────────────────────────────────────────────
         self._overlay    = OverlayWidget(controller=self)
@@ -108,6 +121,8 @@ class LyricsWindow(QObject):
         self.smtc.playback_state_changed.connect(self._on_playback_state)
         self.smtc.tick.connect(self._on_tick)
         self.smtc.start()
+        self._ocr_syncer = NetEaseOcrSyncer(self.smtc, enabled=settings.get_netease_ocr_sync())
+        self._ocr_syncer.start()
 
         # ── 初始显示 ──────────────────────────────────────────────────
         QTimer.singleShot(0, self._apply_mode)
@@ -140,6 +155,7 @@ class LyricsWindow(QObject):
 
     # ── SMTC 信号处理 ─────────────────────────────────────────────────────────
     def _on_song_changed(self, title: str, artist: str, thumb_bytes: bytes) -> None:
+        self._ocr_syncer.set_lyrics(None)
         self._current_title  = title
         self._current_artist = artist
         self._cur_index      = -1
@@ -151,6 +167,7 @@ class LyricsWindow(QObject):
         # 同步播放状态并重置进度
         is_playing = self.smtc._is_playing
         self._is_playing = is_playing
+        self._ocr_syncer.set_playing(is_playing)
         self._overlay.set_playing(is_playing)
         self._fullscreen.set_playing(is_playing)
         self._update_sleep_inhibit()
@@ -208,6 +225,7 @@ class LyricsWindow(QObject):
 
     def _on_playback_state(self, is_playing: bool) -> None:
         self._is_playing = is_playing
+        self._ocr_syncer.set_playing(is_playing)
         self._overlay.set_playing(is_playing)
         self._fullscreen.set_playing(is_playing)
         self._update_sleep_inhibit()
@@ -283,6 +301,7 @@ class LyricsWindow(QObject):
         self._push_lyrics_to_ui()
 
     def _push_lyrics_to_ui(self) -> None:
+        self._ocr_syncer.set_lyrics(self._lyrics)
         self._overlay.set_lyrics(self._lyrics)
         self._fullscreen.set_lyrics(self._lyrics)
         self._fullscreen.set_duration(self.smtc.get_duration_ms())
@@ -293,6 +312,69 @@ class LyricsWindow(QObject):
         self._cur_index = idx
         self._overlay.set_current_time(current_ms, idx)
         self._fullscreen.set_current_time(current_ms, idx)
+
+    def get_translation_menu_state(self) -> tuple[str, list[str]]:
+        if (
+            not self._current_title
+            or not self._lyrics
+            or self._lyrics.is_instrumental
+            or not self._lyrics.lines
+        ):
+            return "", []
+
+        cached_sources = lyrics_fetcher.get_available_translation_sources(
+            self._current_title, self._current_artist
+        )
+        cur = (self._lyrics.trans_provider or "").strip().lower()
+        if not cur and any(line.translation.strip() for line in self._lyrics.lines):
+            cur = (self._lyrics.provider or "").strip().lower()
+        return cur, cached_sources
+
+    def switch_translation_source(self, provider: str) -> None:
+        target = (provider or "").strip().lower()
+        if (
+            not self._current_title
+            or not self._lyrics
+            or self._lyrics.is_instrumental
+            or target not in ("netease", "qqmusic")
+        ):
+            return
+
+        title, artist = self._current_title, self._current_artist
+        cached_sources = lyrics_fetcher.get_available_translation_sources(title, artist)
+        if target in cached_sources:
+            new_parsed, err = lyrics_fetcher.switch_song_translation(
+                title, artist, target, parsed=self._lyrics
+            )
+            self._on_trans_switched(title, artist, new_parsed, err)
+            return
+
+        if self._trans_switching:
+            return
+        self._trans_switching = True
+
+        def _load_translation() -> None:
+            new_parsed, err = lyrics_fetcher.switch_song_translation(title, artist, target)
+            self._sig_trans_switched.emit(title, artist, new_parsed, err)
+
+        threading.Thread(target=_load_translation, daemon=True).start()
+
+    def _on_trans_switched(self, title: str, artist: str, parsed: object, err_msg: str) -> None:
+        self._trans_switching = False
+        if title != self._current_title or artist != self._current_artist:
+            return
+        if parsed is not None:
+            self._lyrics = parsed
+            self._push_lyrics_to_ui()
+            self._overlay.update()
+            self._fullscreen.update()
+        elif err_msg:
+            self._tray.showMessage(
+                "切换翻译源失败",
+                err_msg,
+                QSystemTrayIcon.MessageIcon.Information,
+                2500,
+            )
 
     # ── 设置对话框 ───────────────────────────────────────────────────────────
     def preview_offset(self, offset_ms: int) -> None:
@@ -349,6 +431,7 @@ class LyricsWindow(QObject):
             thumb_bytes=cover_bytes,
         )
         if dlg.exec():
+            self._ocr_syncer.set_enabled(settings.get_netease_ocr_sync())
             self.smtc.WATCHED_APPS = settings.get_watched_apps()
             effective_offset = settings.get_effective_song_offset(self._current_title, self._current_artist)
             self.smtc.set_offset(effective_offset)
@@ -381,31 +464,15 @@ class LyricsWindow(QObject):
 
     # ── 系统托盘 ─────────────────────────────────────────────────────────────
     def _setup_tray(self) -> QSystemTrayIcon:
-        # 绘制托盘图标
-        icon_px = QPixmap(64, 64)
-        icon_px.fill(QColor(0, 0, 0, 0))
-        p = QPainter(icon_px)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        from gui.app_icon import create_app_icon
+        app = QApplication.instance()
+        app_icon = app.windowIcon() if app is not None and not app.windowIcon().isNull() else create_app_icon()
+        if app is not None:
+            app.setWindowIcon(app_icon)
+        self._overlay.setWindowIcon(app_icon)
+        self._fullscreen.setWindowIcon(app_icon)
 
-        from PyQt6.QtGui import QLinearGradient
-        grad = QLinearGradient(0, 0, 64, 64)
-        grad.setColorAt(0.0, QColor(90, 80, 240))
-        grad.setColorAt(1.0, QColor(240, 80, 150))
-        p.setBrush(grad)
-        p.setPen(QColor(255, 255, 255, 80))
-        p.drawRoundedRect(4, 4, 56, 56, 16, 16)
-
-        p.setPen(QColor(255, 255, 255))
-        f = QFont("Segoe UI Symbol", 28)
-        f.setWeight(QFont.Weight.Bold)
-        p.setFont(f)
-        p.drawText(icon_px.rect(), int(Qt.AlignmentFlag.AlignCenter), "♫")
-        p.end()
-
-        app_icon = QIcon(icon_px)
-        QApplication.instance().setWindowIcon(app_icon)
-
-        tray = QSystemTrayIcon(app_icon, QApplication.instance())
+        tray = QSystemTrayIcon(app_icon, app)
         menu = QMenu()
         menu.setStyleSheet("""
             QMenu { background:#181a2e; color:#eee;
@@ -451,6 +518,7 @@ class LyricsWindow(QObject):
                     self._overlay.raise_()
 
     def cleanup(self) -> None:
+        self._ocr_syncer.stop()
         inhibitor.cleanup()
         self.smtc.stop()
         self.smtc.wait(2000)

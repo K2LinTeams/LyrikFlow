@@ -68,6 +68,12 @@ def _create_smtc_page(self) -> QWidget:
 
     l.addWidget(card_smtc)
 
+    self._switch_netease_ocr_sync = QCheckBox("启用网易云桌面歌词 OCR 自动校准")
+    self._switch_netease_ocr_sync.setChecked(settings.get_netease_ocr_sync())
+    self._switch_netease_ocr_sync.setStyleSheet("font-size: 12px; font-weight: 600; color: #1B1F24;")
+    l.addWidget(self._switch_netease_ocr_sync)
+    l.addWidget(QLabel("无需置顶；关闭桌面歌词时会自动回退本地计时。", styleSheet="font-size: 11px; color: #6E7781;"))
+
     # 2. 歌词时间偏移同步微调
     card_sync = MD3Card(bg="#FFFFFF", border="#E1E8F5", radius=18)
     syncl = QVBoxLayout(card_sync)
@@ -330,6 +336,12 @@ def _add_app_preset(self, app_name: str):
 
 
 def _reset_defaults(self):
+    if hasattr(self, "_switch_netease_ocr_sync"):
+        self._switch_netease_ocr_sync.setChecked(True)
+    if hasattr(self, "_combo_trans_provider"):
+        idx_trans_provider = self._combo_trans_provider.findData("follow_main")
+        if idx_trans_provider >= 0:
+            self._combo_trans_provider.setCurrentIndex(idx_trans_provider)
     self._slider_op.setValue(85)
     self._spin_cur.setValue(28)
     self._spin_ctx.setValue(14)
@@ -364,6 +376,22 @@ def _reset_defaults(self):
     self._render_font_items()
     self._refresh_dialog_fonts()
     self._apply_preset_draft("classic")
+    if hasattr(self, "_switch_ai_enabled"):
+        self._switch_ai_enabled.setChecked(False)
+        self._edit_ai_base_url.setText("https://api.openai.com/v1")
+        self._edit_ai_api_key.clear()
+        self._edit_ai_model.setText("gpt-4o-mini")
+        self._spin_ai_timeout.setValue(8)
+        self._switch_ai_match_version.setChecked(True)
+        self._switch_ai_select_trans.setChecked(True)
+        self._switch_ai_fallback_trans.setChecked(False)
+        idx_ai_style = self._combo_ai_style_preset.findData("balanced")
+        if idx_ai_style >= 0:
+            self._combo_ai_style_preset.setCurrentIndex(idx_ai_style)
+        self._edit_ai_style_custom.clear()
+        self._lbl_ai_test_status.clear()
+        self._lbl_ai_test_status.setStyleSheet("font-size: 11px; color: #6E7781;")
+        self._update_ai_controls_enabled()
 
 
 def _save_and_apply(self):
@@ -372,6 +400,9 @@ def _save_and_apply(self):
     apps_raw = self._apps_edit.text()
     apps = [a.strip() for a in apps_raw.split(",") if a.strip()]
     settings.set_watched_apps(apps)
+    settings.set_netease_ocr_sync(self._switch_netease_ocr_sync.isChecked())
+    if hasattr(self, "_combo_trans_provider"):
+        settings.set_preferred_trans_provider(self._combo_trans_provider.currentData() or "follow_main")
     settings.set_show_translation(self._switch_trans.isChecked())
     settings.set_show_romaji(self._switch_roma.isChecked())
     if hasattr(self, "_combo_sec_mode"):
@@ -391,6 +422,17 @@ def _save_and_apply(self):
     settings.set_fullscreen_context_lines(self._spin_fs_lines.value())
     if hasattr(self, "_switch_fs_prevent_sleep"):
         settings.set_fullscreen_prevent_sleep(self._switch_fs_prevent_sleep.isChecked())
+
+    settings.set_ai_enabled(self._switch_ai_enabled.isChecked())
+    settings.set_ai_base_url(self._edit_ai_base_url.text())
+    settings.set_ai_api_key(self._edit_ai_api_key.text())
+    settings.set_ai_model(self._edit_ai_model.text())
+    settings.set_ai_timeout_sec(self._spin_ai_timeout.value())
+    settings.set_ai_auto_match_version(self._switch_ai_match_version.isChecked())
+    settings.set_ai_auto_select_translation(self._switch_ai_select_trans.isChecked())
+    settings.set_ai_fallback_translate(self._switch_ai_fallback_trans.isChecked())
+    settings.set_ai_translation_style_preset(self._combo_ai_style_preset.currentData() or "balanced")
+    settings.set_ai_translation_style_custom(self._edit_ai_style_custom.text())
 
     if self._current_title and hasattr(self, "_chk_song_custom") and self._chk_song_custom is not None:
         cur_key = settings.make_song_key(self._current_title, self._current_artist)

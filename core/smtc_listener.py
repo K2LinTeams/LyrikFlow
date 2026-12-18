@@ -89,6 +89,31 @@ class SMTCListener(QThread):
         with self._state_lock:
             return self._native_duration_ms
 
+    def calibrate_elapsed_ms(self, target_ms: int, min_diff_ms: int = 350) -> bool:
+        with self._state_lock:
+            if self._has_native_timeline or not self._last_title:
+                return False
+            target_ms = max(0, int(target_ms))
+            current_raw = self._get_raw_elapsed_ms_locked()
+            if abs(target_ms - current_raw) < min_diff_ms:
+                return False
+            self._pending_play_baseline = False
+            if self._is_playing:
+                self._play_start_wall = time.monotonic() - (target_ms / 1000.0)
+            else:
+                self._elapsed_when_paused = target_ms
+            emit_ms = self._get_elapsed_ms_locked()
+        self.tick.emit(emit_ms)
+        return True
+
+    def is_netease_without_timeline(self) -> bool:
+        with self._state_lock:
+            app_id = (getattr(self._current_session, "source_app_user_model_id", "") or "").lower()
+            return not self._has_native_timeline and any(key in app_id for key in ("cloudmusic", "netease", "orpheus"))
+
+    def get_raw_elapsed_ms(self) -> int:
+        return self._get_raw_elapsed_ms()
+
     def toggle_play_pause(self) -> None:
         async def _do():
             try:
