@@ -222,8 +222,8 @@ def detect_active_ocr_line(
     """Detect which of 2 OCR line Y-bands is highlighted (colored) vs white/inactive."""
     if len(y_bounds) < 2:
         if len(y_bounds) == 1:
-            _, _, fill = measure_band_color_stats(bgra, w, h, y_bounds[0][0], y_bounds[0][1])
-            return None, fill
+            _, sat0, fill = measure_band_color_stats(bgra, w, h, y_bounds[0][0], y_bounds[0][1])
+            return (0 if sat0 > 10.0 else None), fill
         return None, None
     _, sat0, fill0 = measure_band_color_stats(bgra, w, h, y_bounds[0][0], y_bounds[0][1])
     _, sat1, fill1 = measure_band_color_stats(bgra, w, h, y_bounds[1][0], y_bounds[1][1])
@@ -503,7 +503,7 @@ def match_ocr_to_lyrics(
 
     peak = max(item[0] for item in candidates.values())
     eligible = [idx for idx, item in candidates.items() if item[0] >= peak - 0.08]
-    if prev_matched_idx is not None:
+    if prev_matched_idx is not None and not (pair and highlighted_half is None and prev_matched_idx in eligible):
         forward = [idx for idx in eligible if 1 <= idx - prev_matched_idx <= 3]
         if forward:
             chosen = min(forward, key=lambda idx: (idx - prev_matched_idx, abs(lyrics.lines[idx].time_ms - current_elapsed_ms)))
@@ -531,6 +531,7 @@ class NetEaseOcrSyncer:
         self._thread: Optional[threading.Thread] = None
         self._prev_signature: Optional[bytes] = None
         self._prev_matched_idx: Optional[int] = None
+        self._prev_matched_target_ms: Optional[int] = None
         self._prev_fill_ratio: Optional[float] = None
         self._active_y_band: Optional[tuple[int, int]] = None
         self._known_y_bands: Optional[list[tuple[int, int]]] = None
@@ -567,6 +568,7 @@ class NetEaseOcrSyncer:
             if lyrics is not self._lyrics:
                 self._prev_signature = None
                 self._prev_matched_idx = None
+                self._prev_matched_target_ms = None
                 self._prev_fill_ratio = None
                 self._active_y_band = None
                 self._known_y_bands = None
@@ -625,6 +627,7 @@ class NetEaseOcrSyncer:
                     if self.smtc_listener.calibrate_elapsed_ms(target_ms, min_diff_ms=1000):
                         self._last_cal_mono = now
                     self._prev_matched_idx = match[0]
+                    self._prev_matched_target_ms = match[1]
                     self._coarsely_synced = True
                 self._prev_fill_ratio = fill
             return
@@ -680,9 +683,18 @@ class NetEaseOcrSyncer:
         match = await self._recognize_and_match(bgra, w, h, lyrics)
         if match:
             target = match[1] + max(0, int((time.monotonic() - transition) * 1000))
+            prev_idx = self._prev_matched_idx
+            prev_target_ms = self._prev_matched_target_ms
             self._prev_matched_idx = match[0]
+            self._prev_matched_target_ms = match[1]
             self._coarsely_synced = True
             self._prev_fill_ratio = self._last_active_fill
+            if (
+                prev_idx is not None
+                and match[0] == prev_idx
+                and (prev_target_ms is None or match[1] == prev_target_ms)
+            ):
+                return
             if not self._transition_locked:
                 lock_min_diff = 150 if has_words else 80
                 if self.smtc_listener.calibrate_elapsed_ms(target, min_diff_ms=lock_min_diff):
@@ -691,7 +703,17 @@ class NetEaseOcrSyncer:
             else:
                 cal_cooldown = 2.5 if has_words else 1.5
                 steady_min_diff = 1200 if has_words else 500
-                if (now - self._last_cal_mono) >= cal_cooldown:
+                elapsed_now = self.smtc_listener.get_raw_elapsed_ms()
+                early_next_line = (
+                    prev_idx is not None
+                    and match[0] == prev_idx + 1
+                    and target > elapsed_now
+                    and (
+                        (self._last_active_fill is not None and self._last_active_fill < 0.15)
+                        or (target - elapsed_now) <= 3500
+                    )
+                )
+                if not early_next_line and (now - self._last_cal_mono) >= cal_cooldown:
                     if self.smtc_listener.calibrate_elapsed_ms(target, min_diff_ms=steady_min_diff):
                         self._last_cal_mono = time.monotonic()
                         if has_words:
@@ -759,7 +781,14 @@ class NetEaseOcrSyncer:
                         row_band = y_bounds[row_hl]
                 else:
                     row_band = (int(valid[0][2]), int(valid[0][3]))
-                    _, _, row_fill = measure_band_color_stats(bgra, w, h, row_band[0], row_band[1])
+                    _, sat0, row_fill = measure_band_color_stats(bgra, w, h, row_band[0], row_band[1])
+                    if row_hl is None and sat0 <= 10.0:
+                        preview_y_bands = [row_band]
+                        preview_only = True
+                        continue
+                    row_bands = [row_band]
+                    if row_hl is None:
+                        row_hl = 0
             candidate = match_ocr_to_lyrics(valid, lyrics, elapsed, row_hl, self._prev_matched_idx)
             if candidate and (best_match is None or candidate[2] > best_match[2]):
                 best_match = candidate

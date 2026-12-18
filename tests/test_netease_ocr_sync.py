@@ -545,6 +545,178 @@ class KaraokeProgressTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_single_line_uncolored_preview_waits_for_color(self):
+        listener = SMTCListener()
+        listener._last_title = "ハルジオン"
+        listener._is_playing = True
+        listener._play_start_wall = time.monotonic() - 74.0
+        lyrics = ParsedLyrics(
+            has_words=True,
+            lines=[
+                LyricLine(65630, duration_ms=6950, text="まだあの日の二人に手を伸ばしてる"),
+                LyricLine(85290, duration_ms=1740, text="境界線は自分で引いた"),
+            ],
+        )
+        syncer = NetEaseOcrSyncer(listener, enabled=True)
+        syncer.set_lyrics(lyrics)
+
+        w, h = 120, 180
+        white = (255, 255, 255)
+        pink = (255, 80, 180)
+        frame_preview = _frame(
+            w, h,
+            lambda x, y: white if 75 <= y < 109 else (0, 0, 0),
+        )
+        frame_row0_lit = _frame(
+            w, h,
+            lambda x, y: pink if 75 <= y < 109 else (0, 0, 0),
+        )
+
+        async def fake_recognize_all(bgra, width, height):
+            return [("ja", [("境界線は自分で引いた", 0.51, 75, 109)])]
+
+        syncer._recognize_all = fake_recognize_all
+
+        async def run():
+            m_preview = await syncer._recognize_and_match(frame_preview, w, h, lyrics)
+            self.assertIsNone(m_preview)
+            self.assertEqual(syncer._known_y_bands, [(75, 109)])
+            self.assertIsNone(syncer._prev_active_row)
+            self.assertLess(listener.get_raw_elapsed_ms(), 76000)
+
+            syncer._prev_signature = compute_silhouette_signature(frame_preview, w, h)[1]
+            syncer._coarsely_synced = True
+            syncer._transition_locked = True
+            syncer._last_ocr_mono = time.monotonic() - 5.0
+            syncer._last_cal_mono = time.monotonic() - 5.0
+            await syncer._process_frame(w, h, frame_row0_lit, lyrics, poll_interval_s=0.2)
+            self.assertIsNotNone(syncer._transition_mono)
+            self.assertEqual(syncer._prev_active_row, 0)
+            syncer._transition_mono = time.monotonic() - 0.2
+            await syncer._process_frame(w, h, frame_row0_lit, lyrics, poll_interval_s=0.2)
+            self.assertGreaterEqual(listener.get_raw_elapsed_ms(), 85000)
+
+        asyncio.run(run())
+
+    def test_dual_line_ambiguous_highlight_stays_closest_to_clock(self):
+        lyrics = ParsedLyrics(
+            lines=[
+                LyricLine(1000, text="Current lyric line"),
+                LyricLine(5000, text="Upcoming preview line"),
+            ]
+        )
+        res = match_ocr_to_lyrics(
+            [("Current lyric line", 0.4), ("Upcoming preview line", 0.7)],
+            lyrics,
+            current_elapsed_ms=2200,
+            highlighted_half=None,
+            prev_matched_idx=0,
+        )
+        self.assertIsNotNone(res)
+        self.assertEqual(res[0], 0)
+
+    def test_locked_steady_state_blocks_early_adjacent_next_line(self):
+        listener = SMTCListener()
+        listener._last_title = "Song"
+        listener._is_playing = True
+        lyrics = ParsedLyrics(
+            has_words=False,
+            lines=[
+                LyricLine(1000, text="Line one"),
+                LyricLine(5000, text="Line two"),
+                LyricLine(10000, text="Line three"),
+            ],
+        )
+        syncer = NetEaseOcrSyncer(listener, enabled=True)
+        syncer.set_lyrics(lyrics)
+
+        frame_a = _frame(60, 30, lambda x, y: (255, 255, 255) if (x // 6 + y // 3) % 3 == 0 else (0, 0, 0))
+        frame_b = _frame(60, 30, lambda x, y: (255, 255, 255) if (x // 6 + (y // 3 + 1)) % 3 == 0 else (0, 0, 0))
+        target_line = ["Line two"]
+
+        async def fake_recognize(*args, **kwargs):
+            return [(target_line[0], 0.5)]
+
+        syncer._recognize = fake_recognize
+
+        async def run():
+            listener._play_start_wall = time.monotonic() - 3.0
+            syncer._prev_signature = compute_silhouette_signature(frame_a, 60, 30)[1]
+            syncer._prev_matched_idx = 0
+            syncer._coarsely_synced = True
+            syncer._transition_locked = True
+            syncer._last_ocr_mono = time.monotonic() - 5.0
+            syncer._last_cal_mono = time.monotonic() - 5.0
+
+            # Adjacent next line appears ~2s early -> MUST NOT pull clock forward
+            await syncer._process_frame(60, 30, frame_b, lyrics, poll_interval_s=0.2)
+            syncer._transition_mono = time.monotonic() - 0.2
+            await syncer._process_frame(60, 30, frame_b, lyrics, poll_interval_s=0.2)
+            self.assertLess(listener.get_raw_elapsed_ms(), 3500)
+
+            # Real forward seek across multiple lines (>3.5s ahead) -> MUST calibrate
+            target_line[0] = "Line three"
+            syncer._last_ocr_mono = time.monotonic() - 5.0
+            syncer._last_cal_mono = time.monotonic() - 5.0
+            await syncer._process_frame(60, 30, frame_a, lyrics, poll_interval_s=0.2)
+            syncer._transition_mono = time.monotonic() - 0.2
+            await syncer._process_frame(60, 30, frame_a, lyrics, poll_interval_s=0.2)
+            self.assertGreaterEqual(listener.get_raw_elapsed_ms(), 9800)
+
+        asyncio.run(run())
+
+    def test_same_line_inactive_row_change_does_not_recalibrate(self):
+        listener = SMTCListener()
+        listener._last_title = "Song"
+        listener._is_playing = True
+        lyrics = ParsedLyrics(
+            has_words=False,
+            lines=[
+                LyricLine(1000, text="Line zero"),
+                LyricLine(5000, text="Line one"),
+                LyricLine(10000, text="Line two"),
+            ],
+        )
+        syncer = NetEaseOcrSyncer(listener, enabled=True)
+        syncer.set_lyrics(lyrics)
+
+        frame_a = _frame(60, 30, lambda x, y: (255, 255, 255) if (x // 6 + y // 3) % 3 == 0 else (0, 0, 0))
+        frame_b = _frame(60, 30, lambda x, y: (255, 255, 255) if (x // 6 + (y // 3 + 1)) % 3 == 0 else (0, 0, 0))
+
+        ocr_calls = 0
+
+        async def fake_recognize(*args, **kwargs):
+            nonlocal ocr_calls
+            ocr_calls += 1
+            return [("Line one", 0.5)]
+
+        syncer._recognize = fake_recognize
+
+        async def run():
+            for locked, prev_frame, next_frame, poll_s in (
+                (True, frame_a, frame_b, 0.2),
+                (False, frame_b, frame_a, 0.05),
+            ):
+                listener._play_start_wall = time.monotonic() - 7.5
+                syncer._prev_signature = compute_silhouette_signature(prev_frame, 60, 30)[1]
+                syncer._prev_matched_idx = 1
+                syncer._prev_matched_target_ms = 5000
+                syncer._coarsely_synced = True
+                syncer._transition_locked = locked
+                syncer._transition_mono = None
+                syncer._last_ocr_mono = time.monotonic() - 5.0
+                syncer._last_cal_mono = time.monotonic() - 5.0
+
+                await syncer._process_frame(60, 30, next_frame, lyrics, poll_interval_s=poll_s)
+                self.assertIsNotNone(syncer._transition_mono)
+                syncer._transition_mono = time.monotonic() - 0.2
+                await syncer._process_frame(60, 30, next_frame, lyrics, poll_interval_s=poll_s)
+                self.assertGreaterEqual(listener.get_raw_elapsed_ms(), 7300)
+                self.assertEqual(syncer._transition_locked, locked)
+
+        asyncio.run(run())
+        self.assertEqual(ocr_calls, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
