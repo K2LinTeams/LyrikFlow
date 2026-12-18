@@ -25,14 +25,27 @@ from PyQt6.QtGui import QFont, QFontDatabase
 
 from core import font_manager
 from gui import LyricsWindow
+from gui.app_icon import create_app_icon
+
+
+def _set_windows_app_user_model_id() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LyrikFlow.DesktopLyrics")
+    except Exception:
+        pass
 
 
 def main():
     print("[LyrikFlow] 正在初始化应用...")
+    _set_windows_app_user_model_id()
     app = QApplication(sys.argv)
     app.setApplicationName("LyrikFlow")
     app.setOrganizationName("LyrikFlow")
     app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(create_app_icon())
 
     # 扫描并加载本地字体
     font_manager.scan_fonts()

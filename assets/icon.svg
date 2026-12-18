@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#091024"/><stop offset=".55" stop-color="#0F1736"/><stop offset="1" stop-color="#171235"/>
+    </linearGradient>
+    <radialGradient id="green"><stop stop-color="#10B981" stop-opacity=".55"/><stop offset="1" stop-color="#10B981" stop-opacity="0"/></radialGradient>
+    <radialGradient id="cyan"><stop stop-color="#22D3EE" stop-opacity=".55"/><stop offset="1" stop-color="#22D3EE" stop-opacity="0"/></radialGradient>
+    <radialGradient id="purple"><stop stop-color="#8B5CF6" stop-opacity=".55"/><stop offset="1" stop-color="#8B5CF6" stop-opacity="0"/></radialGradient>
+    <radialGradient id="pink"><stop stop-color="#EC4899" stop-opacity=".55"/><stop offset="1" stop-color="#EC4899" stop-opacity="0"/></radialGradient>
+    <linearGradient id="whiteFacet" x2="1" y2="1"><stop stop-color="#fff" stop-opacity=".28"/><stop offset="1" stop-color="#fff" stop-opacity=".02"/></linearGradient>
+    <linearGradient id="violetFacet" x2="1" y2="1"><stop stop-color="#A78BFA" stop-opacity=".34"/><stop offset="1" stop-color="#6366F1" stop-opacity=".06"/></linearGradient>
+    <linearGradient id="cyanFacet" x2="1" y2="1"><stop stop-color="#67E8F9" stop-opacity=".34"/><stop offset="1" stop-color="#0EA5E9" stop-opacity=".06"/></linearGradient>
+    <linearGradient id="roseFacet" x2="1" y2="1"><stop stop-color="#F472B6" stop-opacity=".30"/><stop offset="1" stop-color="#A855F7" stop-opacity=".05"/></linearGradient>
+    <linearGradient id="mintFacet" x2="1" y2="1"><stop stop-color="#34D399" stop-opacity=".36"/><stop offset="1" stop-color="#2DD4BF" stop-opacity=".05"/></linearGradient>
+    <linearGradient id="shadowFacet" x2="1" y2="1"><stop stop-color="#050816" stop-opacity=".45"/><stop offset="1" stop-color="#0F172A" stop-opacity=".10"/></linearGradient>
+    <linearGradient id="bars" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#E0F2FE" stop-opacity=".72"/><stop offset="1" stop-color="#A5B4FC" stop-opacity=".48"/></linearGradient>
+    <linearGradient id="current" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff"/><stop offset=".52" stop-color="#D7FFF6"/><stop offset="1" stop-color="#7DF9E2"/></linearGradient>
+    <linearGradient id="frame" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#A5F3FC" stop-opacity=".85"/><stop offset=".35" stop-color="#6EE7B7" stop-opacity=".5"/><stop offset=".68" stop-color="#C4B5FD" stop-opacity=".5"/><stop offset="1" stop-color="#F472B6" stop-opacity=".75"/></linearGradient>
+    <filter id="blur"><feGaussianBlur stdDeviation="18"/></filter>
+    <filter id="barGlow" x="-40%" y="-100%" width="180%" height="300%"><feGaussianBlur stdDeviation="10"/></filter>
+    <clipPath id="clip"><rect x="12" y="12" width="232" height="232" rx="54"/></clipPath>
+  </defs>
+  <g clip-path="url(#clip)">
+    <rect width="256" height="256" fill="url(#bg)"/>
+    <g filter="url(#blur)">
+      <circle cx="76" cy="196" r="112" fill="url(#green)"/>
+      <circle cx="145" cy="128" r="118" fill="url(#cyan)"/>
+      <circle cx="188" cy="68" r="108" fill="url(#purple)"/>
+      <circle cx="204" cy="192" r="88" fill="url(#pink)"/>
+    </g>
+    <path d="M12 12H128L86 96 12 118Z" fill="url(#whiteFacet)"/>
+    <path d="M128 12H244V82L162 102 86 96Z" fill="url(#violetFacet)"/>
+    <path d="M12 118L86 96 118 162 48 202 12 188Z" fill="url(#cyanFacet)"/>
+    <path d="M86 96L162 102 184 158 118 162Z" fill="url(#whiteFacet)"/>
+    <path d="M162 102L244 82V166L184 158Z" fill="url(#roseFacet)"/>
+    <path d="M12 188L48 202 114 244H12Z" fill="url(#mintFacet)"/>
+    <path d="M48 202L118 162 166 244H114Z" fill="url(#mintFacet)"/>
+    <path d="M118 162L184 158 244 224V244H166Z" fill="url(#shadowFacet)"/>
+    <path d="M184 158L244 166V224Z" fill="url(#violetFacet)"/>
+    <g fill="none" stroke="#fff" stroke-opacity=".34" stroke-width="1.5" stroke-linejoin="round">
+      <path d="M12 12H128L86 96 12 118M128 12H244V82L162 102 86 96M12 118L86 96 118 162 48 202 12 188M86 96L162 102 184 158 118 162M162 102L244 82V166L184 158M12 188L48 202 114 244H12M48 202L118 162 166 244H114M118 162L184 158 244 224V244H166M184 158L244 166V224"/>
+    </g>
+    <circle cx="86" cy="96" r="2.6" fill="#fff" fill-opacity=".85"/><circle cx="162" cy="102" r="2.2" fill="#A5F3FC" fill-opacity=".85"/><circle cx="118" cy="162" r="2.2" fill="#6EE7B7" fill-opacity=".85"/>
+    <g fill="#030817" fill-opacity=".43">
+      <rect x="64" y="72" width="96" height="24" rx="12"/><rect x="46" y="118" width="164" height="30" rx="15"/><rect x="76" y="168" width="114" height="24" rx="12"/>
+    </g>
+    <rect x="26" y="82" width="204" height="100" rx="50" fill="#2DD4BF" opacity=".35" filter="url(#barGlow)"/>
+    <rect x="64" y="68" width="96" height="24" rx="12" fill="url(#bars)" stroke="#fff" stroke-opacity=".45" stroke-width="1.5"/>
+    <rect x="46" y="114" width="164" height="30" rx="15" fill="url(#current)" stroke="#fff" stroke-opacity=".95" stroke-width="2"/>
+    <rect x="76" y="164" width="114" height="24" rx="12" fill="url(#bars)" stroke="#fff" stroke-opacity=".42" stroke-width="1.5"/>
+  </g>
+  <rect x="13.5" y="13.5" width="229" height="229" rx="52.5" fill="none" stroke="url(#frame)" stroke-width="3"/>
+</svg>

@@ -23,41 +23,22 @@ if sys.platform == "win32":
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def ensure_icon() -> str:
+def ensure_icon(force: bool = False) -> str:
     assets_dir = os.path.join(PROJECT_ROOT, "assets")
     os.makedirs(assets_dir, exist_ok=True)
     icon_path = os.path.join(assets_dir, "icon.ico")
-    if os.path.exists(icon_path) and os.path.getsize(icon_path) > 0:
+    if not force and os.path.exists(icon_path) and os.path.getsize(icon_path) > 0:
         return icon_path
 
     print("[Build] Generating application icon assets/icon.ico...")
     try:
-        from PyQt6.QtCore import Qt
-        from PyQt6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPixmap
+        if PROJECT_ROOT not in sys.path:
+            sys.path.insert(0, PROJECT_ROOT)
         from PyQt6.QtWidgets import QApplication
+        from gui.app_icon import save_multi_size_ico
 
         app = QApplication.instance() or QApplication(sys.argv)
-        px = QPixmap(256, 256)
-        px.fill(QColor(0, 0, 0, 0))
-
-        p = QPainter(px)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        grad = QLinearGradient(0, 0, 256, 256)
-        grad.setColorAt(0.0, QColor(90, 80, 240))
-        grad.setColorAt(1.0, QColor(240, 80, 150))
-        p.setBrush(grad)
-        p.setPen(QColor(255, 255, 255, 80))
-        p.drawRoundedRect(16, 16, 224, 224, 64, 64)
-
-        p.setPen(QColor(255, 255, 255))
-        f = QFont("Segoe UI Symbol", 112)
-        f.setWeight(QFont.Weight.Bold)
-        p.setFont(f)
-        p.drawText(px.rect(), int(Qt.AlignmentFlag.AlignCenter), "♫")
-        p.end()
-
-        px.save(icon_path, "ico")
+        save_multi_size_ico(icon_path)
         print(f"[Build] Icon generated successfully: {icon_path}")
     except Exception as e:
         print(f"[Build Warning] Could not generate icon: {e}, proceeding without icon.")
