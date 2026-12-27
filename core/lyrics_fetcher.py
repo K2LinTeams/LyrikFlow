@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional
 
 from core import ai_assistant, db_cache, settings
-from core.lyrics_parser import ParsedLyrics, apply_translation, parse_raw_bundle
+from core.lyrics_parser import ParsedLyrics, apply_translation, parse_raw_bundle, parse_yrc
 from core.providers import (
     LrclibLyricProvider,
     NeteaseLyricProvider,
@@ -48,6 +48,25 @@ def _put_into_mem_cache(key: str, val: tuple[Optional[ParsedLyrics], Optional[by
         _mem_cache[key] = val
         while len(_mem_cache) > MAX_MEM_CACHE_SIZE:
             _mem_cache.popitem(last=False)
+
+
+def _extract_netease_ref_lrc(
+    raw_netease: Optional[RawLyricResult], title: str = "", artist: str = ""
+) -> str:
+    if not raw_netease or raw_netease.is_instrumental:
+        return ""
+    lrc = (raw_netease.lrc or "").strip()
+    if lrc:
+        return lrc
+    yrc = (raw_netease.yrc or "").strip()
+    if yrc:
+        parsed = parse_yrc(yrc, title=title, artist=artist)
+        return "\n".join(
+            f"[{line.time_ms // 60000:02d}:{(line.time_ms % 60000) / 1000:06.3f}]{line.text}"
+            for line in parsed.lines
+            if line.text.strip()
+        )
+    return ""
 
 
 def _remove_from_mem_cache(key: str) -> None:
@@ -703,6 +722,9 @@ def fetch_lyrics_multi(
                 break
 
     _maybe_apply_ai_fallback_translation(title, artist, final_lyrics)
+
+    if final_lyrics and not final_lyrics.is_instrumental and final_lyrics.provider != "netease":
+        final_lyrics.netease_ref_lrc = _extract_netease_ref_lrc(raw_netease, title, artist)
 
     if on_progress:
         on_progress(1.0)

@@ -44,6 +44,7 @@ class SMTCListener(QThread):
         self._native_duration_ms: int = 0
         self._startup_initialized: bool = False
         self._pending_play_baseline: bool = False
+        self._fresh_song_start_mono: Optional[float] = None
 
         # 会话与事件相关句柄
         self._manager: Any = None
@@ -92,6 +93,10 @@ class SMTCListener(QThread):
         with self._state_lock:
             return self._native_duration_ms
 
+    def is_fresh_song_start(self) -> bool:
+        with self._state_lock:
+            return bool(not self._has_native_timeline and self._fresh_song_start_mono is not None)
+
     def calibrate_elapsed_ms(self, target_ms: int, min_diff_ms: int = 350) -> bool:
         with self._state_lock:
             if self._has_native_timeline or not self._last_title:
@@ -101,6 +106,7 @@ class SMTCListener(QThread):
             if abs(target_ms - current_raw) < min_diff_ms:
                 return False
             self._pending_play_baseline = False
+            self._fresh_song_start_mono = None
             if self._is_playing:
                 self._play_start_wall = time.monotonic() - (target_ms / 1000.0)
             else:
@@ -256,6 +262,7 @@ class SMTCListener(QThread):
     def _detach_current_session(self) -> None:
         with self._state_lock:
             self._pending_play_baseline = False
+            self._fresh_song_start_mono = None
         s = self._current_session
         if s:
             if self._tok_pb is not None:
@@ -399,6 +406,8 @@ class SMTCListener(QThread):
             if not self._has_native_timeline:
                 if is_playing:
                     if self._pending_play_baseline:
+                        if self._startup_initialized:
+                            self._fresh_song_start_mono = now
                         self._play_start_wall = now
                         self._elapsed_when_paused = 0
                         self._pending_play_baseline = False
@@ -416,6 +425,7 @@ class SMTCListener(QThread):
                         return
                 else:
                     if st == 2:
+                        self._fresh_song_start_mono = None
                         self._pending_play_baseline = True
                         self._elapsed_when_paused = 0
                     elif self._is_playing:
@@ -458,6 +468,7 @@ class SMTCListener(QThread):
             with self._state_lock:
                 song_changed = (title != self._last_title or artist != self._last_artist)
                 if not self._startup_initialized or song_changed:
+                    was_initialized = self._startup_initialized
                     self._startup_initialized = True
                     self._last_title = title
                     self._last_artist = artist
@@ -483,6 +494,12 @@ class SMTCListener(QThread):
                     is_currently_playing = (st == 4)
 
                     now_mono = time.monotonic()
+                    if not was_initialized:
+                        self._fresh_song_start_mono = None
+                    elif song_changed and not has_native:
+                        self._fresh_song_start_mono = now_mono if is_currently_playing else None
+                    if has_native:
+                        self._fresh_song_start_mono = None
                     if has_native:
                         self._pending_play_baseline = False
                         self._is_playing = is_currently_playing

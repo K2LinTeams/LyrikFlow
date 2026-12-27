@@ -12,6 +12,8 @@ from core.netease_ocr_sync import (
     detect_active_ocr_line,
     detect_highlighted_half,
     estimate_intra_line_time_ms,
+    estimate_span_time_ms,
+    match_ocr_spans,
     match_ocr_to_lyrics,
     measure_karaoke_fill_ratio,
     silhouette_diff_ratio,
@@ -716,6 +718,145 @@ class KaraokeProgressTests(unittest.TestCase):
 
         asyncio.run(run())
         self.assertEqual(ocr_calls, 2)
+
+
+class RedesignedSyncRegressionTests(unittest.TestCase):
+    @staticmethod
+    def _listener(elapsed_s=1.2):
+        listener = SMTCListener()
+        listener._last_title = "Song"
+        listener._is_playing = True
+        listener._play_start_wall = time.monotonic() - elapsed_s
+        return listener
+
+    @staticmethod
+    def _two_row_frame(active):
+        white, pink = (255, 255, 255), (255, 80, 180)
+        return _frame(120, 80, lambda x, y: (
+            pink if (active == 0 and 12 <= y < 28) or (active == 1 and 48 <= y < 64)
+            else white if 12 <= y < 28 or 48 <= y < 64 else (0, 0, 0)
+        ))
+
+    def test_premature_netease_first_line_with_ref_lrc_does_not_rush_qq_qrc(self):
+        listener = self._listener(1.2)
+        lyrics = ParsedLyrics(
+            provider="qqmusic", has_words=True,
+            lines=[LyricLine(18500, 3500, "第一句歌词"), LyricLine(22000, 4000, "第二句歌词"), LyricLine(26000, 4000, "第三句歌词")],
+            netease_ref_lrc="[00:00.50]第一句歌词\n[00:22.00]第二句歌词\n[00:26.00]第三句歌词",
+        )
+        syncer = NetEaseOcrSyncer(listener, enabled=True)
+        syncer.set_lyrics(lyrics)
+        rows = [("第一句歌词", 0.3, 12, 28), ("第二句歌词", 0.7, 48, 64)]
+        async def recognize_all(bgra, w, h): return [("ja", list(rows))]
+        syncer._recognize_all = recognize_all
+        frame = self._two_row_frame(0)
+        asyncio.run(syncer._process_frame(120, 80, frame, lyrics))
+        self.assertLess(listener.get_raw_elapsed_ms(), 3500)
+        listener._play_start_wall = time.monotonic() - 22.0
+        rows[:] = [("第一句歌词", 0.3, 12, 28), ("第二句歌词", 0.7, 48, 64)]
+        asyncio.run(syncer._process_frame(120, 80, self._two_row_frame(1), lyrics))
+        syncer._transition_mono = time.monotonic() - 0.3
+        syncer._last_ocr_mono = time.monotonic() - 3.0
+        asyncio.run(syncer._process_frame(120, 80, self._two_row_frame(1), lyrics))
+        self.assertLess(abs(listener.get_raw_elapsed_ms() - 22000), 1200)
+
+    def test_fresh_song_start_early_line0_without_ref_lrc_does_not_rush_but_allows_seek_to_later_line(self):
+        listener = self._listener(1.0)
+        listener._fresh_song_start_mono = time.monotonic()
+        lyrics = ParsedLyrics(provider="qqmusic", has_words=True, lines=[
+            LyricLine(20000, 5000, "第一句歌词"), LyricLine(25000, 5000, "第二句歌词"), LyricLine(30000, 5000, "第三句歌词")])
+        syncer = NetEaseOcrSyncer(listener, enabled=True)
+        syncer.set_lyrics(lyrics)
+        rows = [("第一句歌词", 0.3, 12, 28)]
+        async def recognize(*args, **kwargs): return rows
+        syncer._recognize = recognize
+        asyncio.run(syncer._process_frame(120, 80, self._two_row_frame(0), lyrics))
+        self.assertLess(listener.get_raw_elapsed_ms(), 3000)
+        listener._play_start_wall = time.monotonic() - 10.0
+        rows[:] = [("第三句歌词", 0.3, 12, 28)]
+        syncer._prev_signature = None
+        syncer._coarsely_synced = False
+        asyncio.run(syncer._process_frame(120, 80, self._two_row_frame(0), lyrics))
+        self.assertGreaterEqual(listener.get_raw_elapsed_ms(), 29800)
+
+    def test_intro_title_artist_banner_and_credits_do_not_match_chorus_or_preview(self):
+        listener = self._listener()
+        lyrics = ParsedLyrics(provider="qqmusic", has_words=True, title="Don't let you down", artist="長尾ちえみ", lines=[
+            LyricLine(29664, 3420, "色めき立つ人の群れに"), LyricLine(33084, 4000, "いつも自分を重ね合わせ"),
+            *[LyricLine(40000 + i * 3000, 3000, f"歌詞{i}" ) for i in range(13)],
+            LyricLine(85374, 3126, "Don't let you down"), LyricLine(88500, 3000, "今すぐ駆け出して")])
+        syncer = NetEaseOcrSyncer(listener, enabled=True)
+        syncer.set_lyrics(lyrics)
+        rows = [("Don't let you down (原曲: デザイアドライブ) - 長尾ちえみ", 0.3, 12, 28), ("色めき立つ人の群れに", 0.7, 48, 64)]
+        async def recognize_all(bgra, w, h): return [("ja", list(rows))]
+        syncer._recognize_all = recognize_all
+        self.assertIsNone(asyncio.run(syncer._recognize_and_match(self._two_row_frame(0), 120, 80, lyrics)))
+        rows[:] = [("Don't let you down", 0.3, 12, 28), ("今すぐ駆け出して", 0.7, 48, 64)]
+        match = asyncio.run(syncer._recognize_and_match(self._two_row_frame(0), 120, 80, lyrics))
+        self.assertIsNotNone(match)
+        self.assertEqual(match[0], 15)
+        self.assertEqual(match[1], 85374)
+
+    def test_early_karaoke_first_char_sweep_detects_active_row(self):
+        w, h = 200, 120
+        pink, white = (255, 80, 180), (255, 255, 255)
+        frame = _frame(w, h, lambda x, y: (
+            pink if 15 <= y < 40 and x < 30 else white if 15 <= y < 40 or 75 <= y < 100 else (0, 0, 0)
+        ))
+        row, _ = detect_active_ocr_line(frame, w, h, [(12, 43), (72, 103)])
+        self.assertEqual(row, 0)
+
+    def test_chorus_context_disambiguates_identical_active_line_no_score_clamping(self):
+        lyrics = ParsedLyrics(lines=[
+            LyricLine(10000, text="夜空に咲く"), LyricLine(14000, text="春の風"), LyricLine(30000, text="中間の歌"),
+            LyricLine(40000, text="別の歌"), LyricLine(45000, text="別の次句"), LyricLine(50000, text="夜空に咲く"), LyricLine(54000, text="冬の雪")])
+        res = match_ocr_spans([("夜空に咲く", 0.3), ("冬の雪", 0.7)], lyrics, 10500, highlighted_half=0)
+        self.assertIsNotNone(res)
+        self.assertEqual(res.span.start_idx, 5)
+        self.assertEqual(res.resolved_ms, 50000)
+
+    def test_abab_chorus_ordered_next_vs_prev_and_same_line_reocr_no_jump(self):
+        lyrics = ParsedLyrics(lines=[LyricLine(t, text=s) for t, s in zip(
+            [10000, 14000, 18000, 22000, 26000, 90000, 94000, 98000, 102000, 106000],
+            ["A歌詞", "B歌詞", "A歌詞", "B歌詞", "C歌詞"] * 2)])
+        same = match_ocr_spans([("A歌詞", 0.5)], lyrics, 11500, prev_matched_idx=0)
+        self.assertIsNotNone(same)
+        self.assertEqual(same.span.start_idx, 0)
+        ordered = match_ocr_spans([("B歌詞", 0.3), ("A歌詞", 0.7)], lyrics, 14100, highlighted_half=0, prev_matched_idx=0)
+        self.assertIsNotNone(ordered)
+        self.assertEqual(ordered.span.start_idx, 1)
+        locked = match_ocr_spans([("B歌詞", 0.3), ("A歌詞", 0.7)], lyrics, 94100, highlighted_half=0, clock_locked=True)
+        self.assertIsNotNone(locked)
+        self.assertEqual(locked.span.start_idx, 6)
+
+    def test_bidirectional_split_merge_span_context_and_intra_span_fill(self):
+        merged = ParsedLyrics(has_words=True, lines=[
+            LyricLine(17232, 1855, "それでも人は", [LyricWord(17232, 1855, "それでも人は")]),
+            LyricLine(19087, 4428, "醜くも生きようとする", [LyricWord(19087, 4428, "醜くも生きようとする")]),
+            LyricLine(23515, 2948, "それを私は", [LyricWord(23515, 2948, "それを私は")]),
+            LyricLine(26463, 11637, "とても美しいと思う", [LyricWord(26463, 11637, "とても美しいと思う")])])
+        rows = [("それでも人は、醜くも生きようとする", .35), ("それを私は、とても美しいと思う", .75)]
+        first = match_ocr_spans(rows, merged, 17232, highlighted_half=0)
+        second = match_ocr_spans(rows, merged, 23515, highlighted_half=1)
+        self.assertEqual(first.span.start_idx, 0)
+        self.assertEqual(second.span.start_idx, 2)
+        self.assertGreater(estimate_span_time_ms(merged, first.span, .65), 19500)
+
+        split = ParsedLyrics(has_words=True, lines=[LyricLine(22202, 3049, "僅か数メートルが遥かに思えた", [
+            LyricWord(22202, 1490, "僅か数メートルが"), LyricWord(23692, 1559, "遥かに思えた")])])
+        halves = [("僅か数メートルが", .35), ("遥かに思えた", .75)]
+        upper = match_ocr_spans(halves, split, 22202, highlighted_half=0)
+        lower = match_ocr_spans(halves, split, 23692, highlighted_half=1)
+        self.assertEqual(upper.resolved_ms, 22202)
+        self.assertEqual(lower.resolved_ms, 23692)
+        self.assertGreater(estimate_span_time_ms(split, lower.span, .5), 24100)
+
+        staggered = ParsedLyrics(has_words=True, lines=[
+            LyricLine(10000, 3000, "君の声を聞かせて", [LyricWord(10000, 1500, "君の声を"), LyricWord(11500, 1500, "聞かせて")]),
+            LyricLine(13000, 2000, "今すぐに", [LyricWord(13000, 2000, "今すぐに")])])
+        cross = match_ocr_spans([("聞かせて 今すぐに", .5)], staggered, 11500)
+        self.assertIsNotNone(cross)
+        self.assertEqual(cross.resolved_ms, 11500)
 
 
 if __name__ == "__main__":

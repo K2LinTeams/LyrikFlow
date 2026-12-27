@@ -128,6 +128,7 @@ class ParsedLyrics:
     provider: str = ""
     song_id: str = ""
     trans_provider: str = ""
+    netease_ref_lrc: str = ""
 
     def get_line_index(self, time_ms: int) -> int:
         if not self.lines:
@@ -142,7 +143,7 @@ class ParsedLyrics:
         return lo - 1
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "version": 1,
             "provider": self.provider,
             "trans_provider": self.trans_provider,
@@ -156,6 +157,9 @@ class ParsedLyrics:
             "is_instrumental": self.is_instrumental,
             "lines": [line.to_dict() for line in self.lines],
         }
+        if self.netease_ref_lrc:
+            result["netease_ref_lrc"] = self.netease_ref_lrc
+        return result
 
     def to_json(self, indent: Optional[int] = None) -> str:
         if indent is not None:
@@ -177,6 +181,7 @@ class ParsedLyrics:
             provider=str(d.get("provider", "")),
             trans_provider=str(d.get("trans_provider", "")),
             song_id=str(d.get("song_id", "")),
+            netease_ref_lrc=str(d.get("netease_ref_lrc", "")),
         )
 
     @classmethod
