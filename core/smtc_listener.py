@@ -41,6 +41,7 @@ class SMTCListener(QThread):
         self._last_artist: str = ""
         self._last_state: Optional[bool] = None
         self._has_native_timeline: bool = False
+        self._is_seek_enabled: bool = False
         self._native_duration_ms: int = 0
         self._startup_initialized: bool = False
         self._pending_play_baseline: bool = False
@@ -92,6 +93,46 @@ class SMTCListener(QThread):
     def get_duration_ms(self) -> int:
         with self._state_lock:
             return self._native_duration_ms
+
+    def can_seek(self) -> bool:
+        with self._state_lock:
+            return bool(self._has_native_timeline and self._is_seek_enabled and self._current_session is not None)
+
+    def seek_to_lyric_time_ms(self, lyric_time_ms: int) -> bool:
+        with self._state_lock:
+            if not self.can_seek():
+                return False
+            session = self._current_session
+            offset_ms = self._offset_ms
+            native_duration_ms = self._native_duration_ms
+            is_playing = self._is_playing
+
+        raw_target_ms = max(0, int(lyric_time_ms) - offset_ms)
+        if native_duration_ms > 0:
+            raw_target_ms = min(raw_target_ms, native_duration_ms)
+        ticks = int(raw_target_ms) * 10_000
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return False
+
+        async def _do_seek() -> None:
+            try:
+                changed = await session.try_change_playback_position_async(ticks)
+                if changed:
+                    with self._state_lock:
+                        if is_playing:
+                            self._play_start_wall = time.monotonic() - (raw_target_ms / 1000.0)
+                        else:
+                            self._elapsed_when_paused = raw_target_ms
+                        self.tick.emit(self._get_elapsed_ms_locked())
+            except Exception:
+                pass
+
+        try:
+            loop.call_soon_threadsafe(lambda: asyncio.create_task(_do_seek()))
+        except Exception:
+            return False
+        return True
 
     def is_fresh_song_start(self) -> bool:
         with self._state_lock:
@@ -259,10 +300,19 @@ class SMTCListener(QThread):
         end_s = self._td_to_seconds(getattr(tl, "end_time", None)) if tl else 0.0
         return end_s > 0.0
 
+    def _probe_seek_enabled(self, session) -> bool:
+        try:
+            pb = session.get_playback_info()
+            caps = getattr(pb, "controls", None)
+            return bool(caps and getattr(caps, "is_seek_enabled", False))
+        except Exception:
+            return False
+
     def _detach_current_session(self) -> None:
         with self._state_lock:
             self._pending_play_baseline = False
             self._fresh_song_start_mono = None
+            self._is_seek_enabled = False
         s = self._current_session
         if s:
             if self._tok_pb is not None:
@@ -393,6 +443,7 @@ class SMTCListener(QThread):
             return
 
         with self._state_lock:
+            self._is_seek_enabled = self._probe_seek_enabled(session)
             if self._last_state is None:
                 self._last_state = is_playing
                 self._is_playing = is_playing
@@ -453,6 +504,8 @@ class SMTCListener(QThread):
         async with self._prop_lock:
             if self._stop_flag or session != self._current_session:
                 return
+            with self._state_lock:
+                self._is_seek_enabled = self._probe_seek_enabled(session)
             try:
                 props = await session.try_get_media_properties_async()
                 if not props:
@@ -543,6 +596,7 @@ class SMTCListener(QThread):
         last_updated = getattr(tl, "last_updated_time", None) if tl else None
 
         with self._state_lock:
+            self._is_seek_enabled = self._probe_seek_enabled(session)
             # 探测当前会话是否提供有效时间轴
             has_native = self._session_has_timestamps(session, tl)
             self._has_native_timeline = has_native

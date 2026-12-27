@@ -57,8 +57,12 @@ def _make_font(size: int, bold: bool = False) -> QFont:
 # ── 歌词滚动画布 ──────────────────────────────────────────────────────────────
 class LyricsCanvas(QWidget):
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, on_user_activity=None, can_seek_cb=None, on_seek_line=None):
         super().__init__(parent)
+        self.setMouseTracking(True)
+        self.on_user_activity = on_user_activity
+        self.can_seek_cb = can_seek_cb
+        self.on_seek_line = on_seek_line
         self._lyrics: Optional[ParsedLyrics] = None
         self._cur_index: int = -1
         self._base_ms: float = 0.0
@@ -74,6 +78,17 @@ class LyricsCanvas(QWidget):
         self._context_secondary_mode = settings.get_fullscreen_context_secondary_mode()
         self._parse_sections = settings.get_parse_sections()
         self._context_lines = settings.get_fullscreen_context_lines()
+        self._is_browsing: bool = False
+        self._browse_blend: float = 0.0
+        self._browse_expire_mono: float = 0.0
+        self._hover_index: int = -1
+        self._last_mouse_pos: Optional[QPointF] = None
+        self._return_pill_rect: Optional[QRectF] = None
+        self._outro_image: Optional[QImage] = None
+        self._outro_alpha: float = 0.0
+        self._intro_progress: float = 1.0
+        self._pending_song_intro: bool = False
+        self._capturing_transition: bool = False
 
         cur_sz = settings.get_fullscreen_font_size_current()
         ctx_sz = settings.get_fullscreen_font_size_context()
@@ -151,11 +166,197 @@ class LyricsCanvas(QWidget):
         # 超长单句横向平滑相机跟随插值
         is_h_moving = self._scroll_tracker.tick()
 
-        if self._is_playing or is_moving or is_h_moving:
+        now = time.monotonic()
+        parent = self.parentWidget()
+        if (self._is_browsing and not getattr(parent, "_menu_open", False)
+                and now >= self._browse_expire_mono):
+            self.exit_browse_mode()
+
+        target_blend = 1.0 if self._is_browsing else 0.0
+        blend_diff = target_blend - self._browse_blend
+        is_blending = abs(blend_diff) > 0.005
+        if is_blending:
+            self._browse_blend += blend_diff * 0.16
+        else:
+            self._browse_blend = target_blend
+
+        is_outro_fading = self._outro_image is not None and self._outro_alpha > 0.0
+        if is_outro_fading:
+            self._outro_alpha = max(0.0, self._outro_alpha - (16.0 / 260.0))
+            if self._outro_alpha <= 0.0:
+                self._outro_image = None
+
+        intro_diff = 1.0 - self._intro_progress
+        is_intro_moving = abs(intro_diff) > 0.005
+        if is_intro_moving:
+            self._intro_progress += intro_diff * 0.16
+        else:
+            self._intro_progress = 1.0
+
+        if (self._is_playing or is_moving or is_h_moving or is_blending
+                or is_outro_fading or is_intro_moving):
             self.update()
+
+    @property
+    def hover_index(self) -> int:
+        return self._hover_index
+
+    @property
+    def is_browsing(self) -> bool:
+        return self._is_browsing
+
+    def clear_hover(self) -> None:
+        self._hover_index = -1
+        self._last_mouse_pos = None
+        self.update()
+
+    def exit_browse_mode(self) -> None:
+        self._is_browsing = False
+        self._target_offset = self._calc_offset_for(self._cur_index)
+        if not getattr(self.parentWidget(), "_cursor_hidden", False):
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def _can_seek(self) -> bool:
+        return bool(self.can_seek_cb and self.can_seek_cb())
+
+    def line_index_at(self, pos: QPointF) -> int:
+        if not self._lyrics or self._lyrics.is_instrumental or not self._lyrics.lines:
+            return -1
+        w, h = self.width(), self.height()
+        if pos.x() < 70.0 or pos.x() > w - 70.0:
+            return -1
+        y = -self._scroll_offset
+        cur = self._cur_index
+        max_ctx = max(1, self._context_lines)
+        for i, line in enumerate(self._lyrics.lines):
+            _, _, has_t = self._line_meta(i, cur)
+            lh = self._line_height(i, cur, has_t)
+            if line.text.strip():
+                dist = abs(i - cur)
+                if dist == 0:
+                    follow_alpha = 255
+                elif dist <= max_ctx:
+                    ratio = (max_ctx + 1 - dist) / float(max_ctx + 1)
+                    follow_alpha = int(225 * (ratio ** 1.25))
+                else:
+                    follow_alpha = 0
+                line_mid = y + lh * 0.5
+                browse_ratio = min(1.0, abs(line_mid - h * 0.48) / max(1.0, h * 0.5))
+                eased = browse_ratio * browse_ratio * (3.0 - 2.0 * browse_ratio)
+                browse_alpha = 255 if i == cur else (235 if i == self._hover_index else int(195 - 80 * eased))
+                mixed_alpha = follow_alpha * (1.0 - self._browse_blend) + browse_alpha * self._browse_blend
+                fade_factor = 1.0
+                if line_mid < 170.0:
+                    fade_factor = max(0.0, min(1.0, (line_mid - 60.0) / 110.0))
+                elif line_mid > h - 200.0:
+                    fade_factor = max(0.0, min(1.0, (h - 70.0 - line_mid) / 130.0))
+                if mixed_alpha * fade_factor > 15.0 and y - 4.0 <= pos.y() <= y + lh - 12.0:
+                    return i
+            y += lh
+        return -1
+
+    def wheelEvent(self, event):
+        if not self._lyrics or self._lyrics.is_instrumental or not self._lyrics.lines:
+            event.ignore()
+            return
+        if self.on_user_activity:
+            self.on_user_activity()
+        pixel_delta = event.pixelDelta().y()
+        delta_y = float(pixel_delta) if pixel_delta else (event.angleDelta().y() / 120.0) * 96.0
+        low = min(self._calc_offset_for(0), self._calc_offset_for(len(self._lyrics.lines) - 1))
+        high = max(self._calc_offset_for(0), self._calc_offset_for(len(self._lyrics.lines) - 1))
+        self._target_offset = max(low, min(high, self._target_offset - delta_y))
+        self._is_browsing = True
+        self._browse_expire_mono = time.monotonic() + 3.5
+        pos = event.position()
+        hit = self.line_index_at(pos)
+        self._hover_index = hit
+        self.update()
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        pos = event.position()
+        if self._last_mouse_pos is None or (pos - self._last_mouse_pos).manhattanLength() >= 2.0:
+            self._last_mouse_pos = QPointF(pos)
+            if self.on_user_activity:
+                self.on_user_activity()
+            hit = self.line_index_at(pos)
+            if self._is_browsing and hit >= 0:
+                self._browse_expire_mono = max(self._browse_expire_mono, time.monotonic() + 2.5)
+            if self._browse_blend > 0.1 and self._return_pill_rect and self._return_pill_rect.contains(pos):
+                self._hover_index = -1
+                if not getattr(self.parentWidget(), "_cursor_hidden", False):
+                    self.setCursor(Qt.CursorShape.PointingHandCursor)
+            else:
+                self._hover_index = hit
+                if not getattr(self.parentWidget(), "_cursor_hidden", False):
+                    cursor = Qt.CursorShape.PointingHandCursor if hit >= 0 and self._can_seek() else Qt.CursorShape.ArrowCursor
+                    self.setCursor(cursor)
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover_index = -1
+        if not getattr(self.parentWidget(), "_cursor_hidden", False):
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if self.on_user_activity:
+            self.on_user_activity()
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position()
+            if self._browse_blend > 0.1 and self._return_pill_rect and self._return_pill_rect.contains(pos):
+                self.exit_browse_mode()
+                event.accept()
+                return
+            hit = self.line_index_at(pos)
+            if hit >= 0 and self._can_seek():
+                if self.on_seek_line:
+                    self.on_seek_line(hit)
+                self.exit_browse_mode()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def begin_song_transition(self) -> None:
+        if (self._lyrics and not self._lyrics.is_instrumental and self._lyrics.lines
+                and self.width() > 50 and self.height() > 50):
+            dpr = self.devicePixelRatioF()
+            image = QImage(
+                int(self.width() * dpr), int(self.height() * dpr),
+                QImage.Format.Format_ARGB32_Premultiplied,
+            )
+            image.setDevicePixelRatio(dpr)
+            image.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(image)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+            self._capturing_transition = True
+            self._paint_lyrics_content(painter, self.width(), self.height())
+            self._capturing_transition = False
+            painter.end()
+            self._outro_image = image
+            self._outro_alpha = 1.0
+        self._pending_song_intro = True
 
     def set_lyrics(self, lyrics: Optional[ParsedLyrics]):
         self._lyrics = lyrics
+        self._is_browsing = False
+        self._browse_blend = 0.0
+        self._hover_index = -1
+        self._return_pill_rect = None
+        if self._pending_song_intro:
+            if lyrics and not lyrics.is_instrumental and lyrics.lines:
+                self._intro_progress = 0.0
+                self._pending_song_intro = False
+            elif lyrics is not None:
+                self._intro_progress = 1.0
+                self._pending_song_intro = False
+        else:
+            self._intro_progress = 1.0
         # 切歌时统一判定整首歌是否具备逐字数据
         self._is_verbatim_song = bool(
             lyrics and any(bool(line.words) for line in lyrics.lines)
@@ -173,7 +374,8 @@ class LyricsCanvas(QWidget):
         if idx != self._cur_index:
             prev_idx = self._cur_index
             self._cur_index = idx
-            self._target_offset = self._calc_offset_for(idx)
+            if not self._is_browsing:
+                self._target_offset = self._calc_offset_for(idx)
             self._scroll_tracker.reset()
             if prev_idx < 0:
                 self._scroll_offset = self._target_offset
@@ -184,7 +386,8 @@ class LyricsCanvas(QWidget):
             return
         prev_idx = self._cur_index
         self._cur_index = idx
-        self._target_offset = self._calc_offset_for(idx)
+        if not self._is_browsing:
+            self._target_offset = self._calc_offset_for(idx)
         self._scroll_tracker.reset()
         if prev_idx < 0:
             self._scroll_offset = self._target_offset
@@ -446,16 +649,10 @@ class LyricsCanvas(QWidget):
                     p.setPen(QColor(c_sec.red(), c_sec.green(), c_sec.blue(), sec_alpha))
                     p.drawText(QPointF(ttx, sub_y + tfm.ascent()), sec_text)
 
-    def paintEvent(self, event):
+    def _paint_lyrics_content(self, painter: QPainter, w: int, h: int):
         if not self._lyrics or self._lyrics.is_instrumental:
+            self._return_pill_rect = None
             return
-
-        w, h = self.width(), self.height()
-
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-
         cur = self._cur_index
         live_ms = self._get_live_elapsed_ms()
         y = -self._scroll_offset
@@ -497,10 +694,35 @@ class LyricsCanvas(QWidget):
             elif line_mid > (h - 200.0):
                 fade_factor = max(0.0, min(1.0, (h - 70.0 - line_mid) / 130.0))
 
+            browse_ratio = min(1.0, abs(line_mid - h * 0.48) / max(1.0, h * 0.5))
+            eased_ratio = browse_ratio * browse_ratio * (3.0 - 2.0 * browse_ratio)
+            if i == cur:
+                browse_alpha = 255
+            elif i == self._hover_index:
+                browse_alpha = 235
+            else:
+                browse_alpha = int(195 - 80 * eased_ratio)
+            base_alpha = int(base_alpha * (1.0 - self._browse_blend) + browse_alpha * self._browse_blend)
+
             final_alpha = int(base_alpha * fade_factor)
             if final_alpha <= 2:
                 y += lh
                 continue
+
+            parent = self.parentWidget()
+            if i == self._hover_index and not getattr(parent, "_cursor_hidden", False):
+                hover_rect = QRectF(70.0, y + 2.0, max(0.0, w - 140.0), max(0.0, lh - 20.0))
+                hover_path = QPainterPath()
+                hover_path.addRoundedRect(hover_rect, 12.0, 12.0)
+                painter.fillPath(hover_path, QColor(255, 255, 255, 16))
+                if self._can_seek():
+                    timestamp_ms = max(0, int(self._lyrics.lines[i].time_ms))
+                    timestamp = f"▶ {timestamp_ms // 60000:02d}:{(timestamp_ms // 1000) % 60:02d}"
+                    accent = QColor(self._color_accent)
+                    accent.setAlpha(int(190 * max(0.0, min(1.0, fade_factor))))
+                    painter.setFont(_make_font(11, bold=True))
+                    painter.setPen(accent)
+                    painter.drawText(QPointF(84.0, y + self._fm_near.ascent() + 3.0), timestamp)
 
             # 主文本绘制
             painter.setFont(fnt)
@@ -624,12 +846,55 @@ class LyricsCanvas(QWidget):
 
             y += lh
 
+        self._return_pill_rect = None
+        if self._browse_blend > 0.04 and not self._capturing_transition:
+            pill_text = "↺  回到当前播放"
+            pill_font = _make_font(13, bold=False)
+            pill_fm = QFontMetrics(pill_font)
+            pill_w = pill_fm.horizontalAdvance(pill_text) + 36
+            pill_h = pill_fm.height() + 18
+            pill_rect = QRectF((w - pill_w) / 2.0, h - 76.0, pill_w, pill_h)
+            self._return_pill_rect = pill_rect
+            alpha = int(210 * self._browse_blend)
+            pill_path = QPainterPath()
+            pill_path.addRoundedRect(pill_rect, pill_h / 2.0, pill_h / 2.0)
+            painter.fillPath(pill_path, QColor(22, 26, 36, int(185 * self._browse_blend)))
+            painter.setPen(QPen(QColor(255, 255, 255, int(45 * self._browse_blend)), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(pill_path)
+            painter.setFont(pill_font)
+            painter.setPen(QColor(255, 255, 255, alpha))
+            painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, pill_text)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        if self._outro_image is not None and self._outro_alpha > 0.01:
+            painter.save()
+            painter.setOpacity(self._outro_alpha)
+            painter.drawImage(QPointF(0.0, -16.0 * (1.0 - self._outro_alpha)), self._outro_image)
+            painter.restore()
+        if self._lyrics and not self._lyrics.is_instrumental:
+            if self._intro_progress < 0.999:
+                painter.save()
+                painter.setOpacity(self._intro_progress)
+                painter.translate(0.0, 18.0 * (1.0 - self._intro_progress))
+                self._paint_lyrics_content(painter, self.width(), self.height())
+                painter.restore()
+            else:
+                self._paint_lyrics_content(painter, self.width(), self.height())
+        else:
+            self._return_pill_rect = None
+        painter.end()
+
 
 # ── 全画幅主窗口 ──────────────────────────────────────────────────────────────
 class FullscreenWidget(QWidget):
 
     def __init__(self, controller, parent=None):
         super().__init__(parent)
+        self.setMouseTracking(True)
         self._ctrl = controller
         self._thumb_pixmap: Optional[QPixmap] = None
         self._title: str  = ""
@@ -639,6 +904,18 @@ class FullscreenWidget(QWidget):
         self._is_playing: bool = False
         self._elapsed_ms: int = 0
         self._total_ms: int = 0
+        self._last_activity_mono: float = time.monotonic()
+        self._hud_alpha: float = 1.0
+        self._cursor_hidden: bool = False
+        self._menu_open: bool = False
+        self._last_mouse_pos: Optional[QPointF] = None
+        self._prev_title: str = ""
+        self._prev_artist: str = ""
+        self._meta_transition: float = 1.0
+        self._center_intro: float = 1.0
+        self._toast_text: str = ""
+        self._toast_alpha: float = 0.0
+        self._toast_expire_mono: float = 0.0
         self._load_theme_colors()
 
         # 环境光晕三点采样色彩
@@ -663,7 +940,12 @@ class FullscreenWidget(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
         # 歌词画布
-        self._canvas = LyricsCanvas(self)
+        self._canvas = LyricsCanvas(
+            self,
+            on_user_activity=self.notify_user_activity,
+            can_seek_cb=self._can_seek,
+            on_seek_line=self._seek_to_line_index,
+        )
 
         # 封面加载动画状态
         self._loading_progress: float = 1.0
@@ -782,27 +1064,102 @@ class FullscreenWidget(QWidget):
 
     # ── 公共接口 ─────────────────────────────────────────────────────────────
     def set_song(self, title: str, artist: str, thumb_bytes: bytes):
-        self._title  = title.strip()
-        self._artist = artist.strip()
-        self._prev_thumb_pixmap = None
-        self._thumb_crossfade = 1.0
+        new_t = title.strip()
+        new_a = artist.strip()
+        song_switched = new_t != self._title or new_a != self._artist
+        old_thumb = self._thumb_pixmap
+        if song_switched:
+            self._canvas.begin_song_transition()
+            self._prev_title = self._title
+            self._prev_artist = self._artist
+            self._meta_transition = 0.0
+            self._center_intro = 0.0
+        self._title = new_t
+        self._artist = new_a
+
+        new_pixmap: Optional[QPixmap] = None
         if thumb_bytes:
             img = QImage.fromData(bytes(thumb_bytes))
             if not img.isNull():
-                self._thumb_pixmap = QPixmap.fromImage(img)
-                self._cover_alpha = 1.0
-                self._target_cover_alpha = 1.0
+                new_pixmap = QPixmap.fromImage(img)
+
+        if new_pixmap is not None:
+            self._thumb_pixmap = new_pixmap
+            if song_switched and old_thumb and not old_thumb.isNull():
+                self._prev_thumb_pixmap = old_thumb
+                self._thumb_crossfade = 0.0
             else:
+                self._prev_thumb_pixmap = None
+                self._thumb_crossfade = 1.0
+            self._cover_alpha = 1.0
+            self._target_cover_alpha = 1.0
+        else:
+            self._prev_thumb_pixmap = None
+            self._thumb_crossfade = 1.0
+            if not old_thumb or old_thumb.isNull():
                 self._thumb_pixmap = None
                 self._cover_alpha = 0.0
-                self._target_cover_alpha = 0.0
-        else:
-            self._thumb_pixmap = None
-            self._cover_alpha = 0.0
             self._target_cover_alpha = 0.0
 
         self._update_background(self._thumb_pixmap)
         self._update_ambient_palette(self._thumb_pixmap)
+        self.update()
+
+    def _can_seek(self) -> bool:
+        return bool(hasattr(self._ctrl, "can_seek") and self._ctrl.can_seek())
+
+    def _seek_to_line_index(self, idx: int) -> None:
+        if (self._lyrics and 0 <= idx < len(self._lyrics.lines)
+                and self._can_seek()):
+            self._ctrl.seek_to_ms(self._lyrics.lines[idx].time_ms)
+
+    def notify_user_activity(self) -> None:
+        self._last_activity_mono = time.monotonic()
+        if self._cursor_hidden:
+            self._cursor_hidden = False
+            self.unsetCursor()
+            self._canvas.unsetCursor()
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        pos = event.position()
+        if self._last_mouse_pos is None or (pos - self._last_mouse_pos).manhattanLength() >= 2.0:
+            self._last_mouse_pos = QPointF(pos)
+            self.notify_user_activity()
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event):
+        self.notify_user_activity()
+        super().mousePressEvent(event)
+
+    def wheelEvent(self, event):
+        self.notify_user_activity()
+        super().wheelEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.notify_user_activity()
+
+    def hideEvent(self, event):
+        if self._cursor_hidden:
+            self.unsetCursor()
+            self._canvas.unsetCursor()
+        self._cursor_hidden = False
+        super().hideEvent(event)
+
+    def _copy_line_text(self, line, include_translation: bool = False) -> None:
+        text = line.text.strip()
+        translation = line.translation.strip()
+        if include_translation and translation:
+            text = f"{text}\n{translation}"
+        if not text:
+            return
+        QApplication.clipboard().setText(text)
+        preview = text.replace("\n", " / ")
+        if len(preview) > 26:
+            preview = preview[:25] + "…"
+        self._toast_text = f"✓  已复制：「{preview}」"
+        self._toast_expire_mono = time.monotonic() + 1.5
         self.update()
 
     def update_hd_cover(self, hd_cover_bytes: bytes):
@@ -876,6 +1233,41 @@ class FullscreenWidget(QWidget):
 
     def _on_fs_tick(self) -> None:
         is_animating = False
+        now = time.monotonic()
+        idle = (not self._menu_open) and ((now - self._last_activity_mono) >= 3.0)
+        hud_target = 0.0 if idle else 1.0
+        hud_diff = hud_target - self._hud_alpha
+        if abs(hud_diff) > 0.005:
+            self._hud_alpha += hud_diff * 0.16
+            is_animating = True
+        else:
+            self._hud_alpha = hud_target
+        if idle and not self._cursor_hidden:
+            self._cursor_hidden = True
+            self.setCursor(Qt.CursorShape.BlankCursor)
+            self._canvas.setCursor(Qt.CursorShape.BlankCursor)
+            self._canvas.clear_hover()
+
+        for attr in ("_meta_transition", "_center_intro"):
+            value = getattr(self, attr)
+            diff = 1.0 - value
+            if abs(diff) > 0.005:
+                setattr(self, attr, value + diff * 0.16)
+                is_animating = True
+            elif value < 1.0:
+                setattr(self, attr, 1.0)
+
+        toast_target = 1.0 if self._toast_text and now < self._toast_expire_mono else 0.0
+        toast_diff = toast_target - self._toast_alpha
+        if abs(toast_diff) > 0.005:
+            self._toast_alpha += toast_diff * 0.22
+            is_animating = True
+        else:
+            self._toast_alpha = toast_target
+            if toast_target == 0.0 and self._toast_alpha <= 0.005:
+                self._toast_text = ""
+        if self._toast_text and (now >= self._toast_expire_mono or self._toast_alpha < 0.995):
+            is_animating = True
 
         diff_p = self._target_loading_progress - self._loading_progress
         if abs(diff_p) > 0.001:
@@ -890,6 +1282,8 @@ class FullscreenWidget(QWidget):
             is_animating = True
         else:
             self._cover_alpha = self._target_cover_alpha
+            if self._target_cover_alpha <= 0.0 and self._cover_alpha <= 0.005:
+                self._thumb_pixmap = None
 
         diff_bg = 1.0 - self._bg_crossfade
         if diff_bg > 0.01:
@@ -1043,7 +1437,7 @@ class FullscreenWidget(QWidget):
             target_rect = cover_rect.toRect()
 
             if self._prev_thumb_pixmap and not self._prev_thumb_pixmap.isNull() and self._thumb_crossfade < 1.0:
-                painter.setOpacity(self._cover_alpha)
+                painter.setOpacity(self._cover_alpha * (1.0 - self._thumb_crossfade))
                 scaled_prev = self._prev_thumb_pixmap.scaled(
                     thumb_size * 2, thumb_size * 2,
                     Qt.AspectRatioMode.KeepAspectRatioByExpanding,
@@ -1070,18 +1464,46 @@ class FullscreenWidget(QWidget):
             painter.restore()
 
         tx = margin + thumb_size + 16
-        painter.setFont(_make_font(18, bold=True))
-        painter.setPen(QColor(255, 255, 255, 240))
-        painter.drawText(tx, margin + 26, self._title or "正在播放")
-
-        painter.setFont(_make_font(13, bold=False))
-        if self._lyrics and self._lyrics.is_instrumental:
-            painter.setPen(QColor(120, 205, 255, 220))
+        if self._meta_transition < 0.999:
+            t = self._meta_transition
+            if self._prev_title:
+                painter.save()
+                painter.setOpacity(1.0 - t)
+                painter.setFont(_make_font(18, bold=True))
+                painter.setPen(QColor(255, 255, 255, 240))
+                painter.drawText(tx, margin + 26 - 8.0 * t, self._prev_title)
+                painter.setFont(_make_font(13, bold=False))
+                painter.setPen(QColor(255, 255, 255, 130))
+                painter.drawText(tx, margin + 48 - 8.0 * t, self._prev_artist)
+                painter.restore()
+            painter.save()
+            painter.setOpacity(t)
+            painter.setFont(_make_font(18, bold=True))
+            painter.setPen(QColor(255, 255, 255, 240))
+            painter.drawText(tx, margin + 26 + 10.0 * (1.0 - t), self._title or "正在播放")
+            painter.setFont(_make_font(13, bold=False))
+            if self._lyrics and self._lyrics.is_instrumental:
+                painter.setPen(QColor(120, 205, 255, 220))
+            else:
+                painter.setPen(QColor(255, 255, 255, 130))
+            painter.drawText(tx, margin + 48 + 10.0 * (1.0 - t), self._artist or "")
+            painter.restore()
         else:
-            painter.setPen(QColor(255, 255, 255, 130))
-        painter.drawText(tx, margin + 48, self._artist or "")
+            painter.setFont(_make_font(18, bold=True))
+            painter.setPen(QColor(255, 255, 255, 240))
+            painter.drawText(tx, margin + 26, self._title or "正在播放")
+
+            painter.setFont(_make_font(13, bold=False))
+            if self._lyrics and self._lyrics.is_instrumental:
+                painter.setPen(QColor(120, 205, 255, 220))
+            else:
+                painter.setPen(QColor(255, 255, 255, 130))
+            painter.drawText(tx, margin + 48, self._artist or "")
 
         if self._lyrics and self._lyrics.is_instrumental:
+            painter.save()
+            painter.setOpacity(self._center_intro)
+            painter.translate(0.0, 14.0 * (1.0 - self._center_intro))
             avail_size = min(float(w) * 0.42, float(h) * 0.46)
             center_size = float(min(360, max(180, int(avail_size))))
             cx = (float(w) - center_size) / 2.0
@@ -1121,7 +1543,7 @@ class FullscreenWidget(QWidget):
                 target_rect = center_rect.toRect()
 
                 if self._prev_thumb_pixmap and not self._prev_thumb_pixmap.isNull() and self._thumb_crossfade < 1.0:
-                    painter.setOpacity(base_center_alpha)
+                    painter.setOpacity(base_center_alpha * (1.0 - self._thumb_crossfade))
                     scaled_prev = self._prev_thumb_pixmap.scaled(
                         target_rect.size() * 2,
                         Qt.AspectRatioMode.KeepAspectRatioByExpanding,
@@ -1170,13 +1592,38 @@ class FullscreenWidget(QWidget):
                 span_angle = -int(max(8.0, min(360.0, self._loading_progress * 360.0)) * 16.0)
                 painter.drawArc(ring_rect, start_angle, span_angle)
                 painter.restore()
+            painter.restore()
 
         hints_font = _make_font(11, bold=False)
         painter.setFont(hints_font)
-        painter.setPen(QColor(255, 255, 255, 75))
-        hints = "← -0.1s  |  → +0.1s  |  Space 播放/暂停  |  S 设置  |  O 桌面悬浮条  |  Esc 退出全屏"
-        fm = QFontMetrics(hints_font)
-        painter.drawText((w - fm.horizontalAdvance(hints)) // 2, h - 22, hints)
+        hud_alpha = int(75 * self._hud_alpha)
+        if hud_alpha > 1:
+            painter.setPen(QColor(255, 255, 255, hud_alpha))
+            hints = "← -0.1s  |  → +0.1s  |  Space 播放/暂停  |  Ctrl+C 复制单句  |  S 设置  |  O 桌面悬浮条  |  Esc 退出全屏"
+            fm = QFontMetrics(hints_font)
+            painter.drawText((w - fm.horizontalAdvance(hints)) // 2, h - 22, hints)
+
+        if self._toast_alpha > 0.01 and self._toast_text:
+            toast_font = _make_font(13, bold=False)
+            toast_fm = QFontMetrics(toast_font)
+            toast_rect = QRectF(
+                (w - toast_fm.horizontalAdvance(self._toast_text) - 40) / 2.0,
+                32.0,
+                toast_fm.horizontalAdvance(self._toast_text) + 40.0,
+                toast_fm.height() + 20.0,
+            )
+            toast_path = QPainterPath()
+            toast_path.addRoundedRect(toast_rect, toast_rect.height() / 2.0, toast_rect.height() / 2.0)
+            painter.save()
+            painter.setOpacity(self._toast_alpha)
+            painter.fillPath(toast_path, QColor(20, 24, 34, 190))
+            painter.setPen(QPen(QColor(255, 255, 255, 50), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(toast_path)
+            painter.setFont(toast_font)
+            painter.setPen(QColor(255, 255, 255, 235))
+            painter.drawText(toast_rect, Qt.AlignmentFlag.AlignCenter, self._toast_text)
+            painter.restore()
 
         painter.end()
 
@@ -1189,7 +1636,15 @@ class FullscreenWidget(QWidget):
     # ── 键盘 ─────────────────────────────────────────────────────────────────
     def keyPressEvent(self, e: QKeyEvent):
         key = e.key()
-        if key == Qt.Key.Key_Escape or key == Qt.Key.Key_O:
+        if key == Qt.Key.Key_C and (e.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            idx = self._canvas.hover_index if self._canvas.hover_index >= 0 else self._cur_index
+            if self._lyrics and 0 <= idx < len(self._lyrics.lines):
+                self._copy_line_text(self._lyrics.lines[idx], include_translation=False)
+            e.accept()
+        elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._canvas.is_browsing:
+            self._canvas.exit_browse_mode()
+            e.accept()
+        elif key == Qt.Key.Key_Escape or key == Qt.Key.Key_O:
             self._ctrl.switch_mode("overlay")
         elif key == Qt.Key.Key_S:
             self._ctrl.open_settings()
@@ -1215,6 +1670,27 @@ class FullscreenWidget(QWidget):
             QMenu::item:selected { background: rgba(255, 255, 255, 0.15); }
         """
         menu.setStyleSheet(menu_style)
+        hit_idx = self._canvas.line_index_at(QPointF(self._canvas.mapFromGlobal(e.globalPos())))
+        target_idx = hit_idx if hit_idx >= 0 else self._cur_index
+        if (self._lyrics and not self._lyrics.is_instrumental
+                and 0 <= target_idx < len(self._lyrics.lines)):
+            target_line = self._lyrics.lines[target_idx]
+            if target_line.text.strip():
+                if self._canvas._show_translation and target_line.translation.strip():
+                    act_copy = menu.addAction("📋  复制原文")
+                    act_copy.triggered.connect(
+                        lambda _=False, line=target_line: self._copy_line_text(line, include_translation=False)
+                    )
+                    act_copy_translation = menu.addAction("📋  复制原文+译文")
+                    act_copy_translation.triggered.connect(
+                        lambda _=False, line=target_line: self._copy_line_text(line, include_translation=True)
+                    )
+                else:
+                    act_copy = menu.addAction("📋  复制此句")
+                    act_copy.triggered.connect(
+                        lambda _=False, line=target_line: self._copy_line_text(line, include_translation=False)
+                    )
+                menu.addSeparator()
         act_ov = menu.addAction("🪟  悬浮条模式")
         act_sett = menu.addAction("⚙  设置...")
         menu.addSeparator()
@@ -1244,7 +1720,13 @@ class FullscreenWidget(QWidget):
         act_ro.triggered.connect(self._toggle_romaji)
         act_sec.triggered.connect(self._toggle_parse_sections)
         act_quit.triggered.connect(QApplication.quit)
-        menu.exec(e.globalPos())
+        self._menu_open = True
+        self.notify_user_activity()
+        try:
+            menu.exec(e.globalPos())
+        finally:
+            self._menu_open = False
+            self.notify_user_activity()
 
     def _toggle_translation(self):
         show = not self._canvas._show_translation

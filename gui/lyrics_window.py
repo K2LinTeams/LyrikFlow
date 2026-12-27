@@ -128,6 +128,12 @@ class LyricsWindow(QObject):
         QTimer.singleShot(0, self._apply_mode)
 
     # ── 模式切换 ─────────────────────────────────────────────────────────────
+    def can_seek(self) -> bool:
+        return self.smtc.can_seek()
+
+    def seek_to_ms(self, lyric_time_ms: int) -> bool:
+        return self.smtc.seek_to_lyric_time_ms(lyric_time_ms)
+
     def switch_mode(self, mode: str) -> None:
         self._mode = mode
         settings.set_mode(mode)
